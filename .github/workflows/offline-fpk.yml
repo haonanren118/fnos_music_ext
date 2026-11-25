@@ -2,7 +2,7 @@ name: Offline FPK (manual)
 
 # 手动构建「离线版」fpk：内置 fnmusic-sources:latest docker 镜像（约 1.2GB 未压缩），
 # 新用户装机时无需联网拉取基础镜像。CI 常规发版只出在线版（见 release.yml）。
-# 触发：gh workflow run offline-fpk.yml --ref main -f tag=v2.7.8
+# 触发：gh workflow run offline-fpk.yml --ref main -f tag=v2.7.8 -f arch=arm64
 on:
   workflow_dispatch:
     inputs:
@@ -10,6 +10,14 @@ on:
         description: "要打包的发行标签（须与该 tag 的 VERSION 一致）"
         required: true
         default: "v2.7.8"
+      arch:
+        description: "内置镜像的目标架构"
+        type: choice
+        required: true
+        default: "amd64"
+        options:
+          - amd64
+          - arm64
 
 permissions:
   contents: read
@@ -17,9 +25,10 @@ permissions:
 jobs:
   build-offline-fpk:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
     env:
       TARGET_TAG: ${{ inputs.tag }}
+      TARGET_ARCH: ${{ inputs.arch }}
       FNPACK_VERSION: "1.2.3"
 
     steps:
@@ -42,6 +51,12 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
           df -h /
 
+      - name: Enable arm64 emulation
+        if: ${{ inputs.arch == 'arm64' }}
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
       - name: Install fnpack (linux-amd64)
         run: |
           set -euo pipefail
@@ -52,24 +67,51 @@ jobs:
           fnpack --help > /tmp/fnpack-help.txt
           head -5 /tmp/fnpack-help.txt
 
-      - name: Build amd64 service image
+      - name: Build service image (${{ inputs.arch }})
         # 仓库默认 apt/pip 指向国内镜像源；GitHub runner 在境外，显式切到官方源，
         # lxserver 预编译包由 Dockerfile 直连 GitHub Release 下载并做 sha256 校验。
         run: |
           set -euo pipefail
-          docker build -f container/Dockerfile -t fnmusic-sources:latest \
-            --build-arg BASE_IMAGE=python:3.13-slim \
-            --build-arg PIP_INDEX_URL=https://pypi.org/simple \
-            --build-arg APT_MIRROR="" \
-            --progress=plain .
+          if [ "${TARGET_ARCH}" = "arm64" ]; then
+            # v2.7.8 tag 的 container/lxserver-vendor/ 只有 package.json，缺 .node；
+            # Dockerfile 的 ARM 分支强校验该文件，缺失会直接构建失败。
+            # npm 同名平台包 0.2.5 与之匹配（aarch64 ELF），仅在构建期补齐，不回写仓库。
+            url="$(curl -fsSL https://registry.npmjs.org/music-tag-native-linux-arm64-gnu/0.2.5 \
+              | python3 -c 'import sys,json; print(json.load(sys.stdin)["dist"]["tarball"])')"
+            mkdir -p container/lxserver-vendor/music-tag-native-linux-arm64-gnu
+            curl -fsSL -o /tmp/mtn.tgz "${url}"
+            tar -xzf /tmp/mtn.tgz \
+              -C container/lxserver-vendor/music-tag-native-linux-arm64-gnu \
+              --strip-components=1 package/music-tag-native.linux-arm64-gnu.node
+            test -s container/lxserver-vendor/music-tag-native-linux-arm64-gnu/music-tag-native.linux-arm64-gnu.node
+            echo "vendored arm64 native module OK"
+          fi
+          BUILD_ARGS=(
+            --build-arg BASE_IMAGE=python:3.13-slim
+            --build-arg PIP_INDEX_URL=https://pypi.org/simple
+            --build-arg APT_MIRROR=""
+          )
+          if [ "${TARGET_ARCH}" = "arm64" ]; then
+            docker buildx create --use --name offline-builder --driver docker-container
+            docker buildx build --platform linux/arm64 --load \
+              -f container/Dockerfile -t fnmusic-sources:latest \
+              "${BUILD_ARGS[@]}" --progress=plain .
+          else
+            docker build -f container/Dockerfile -t fnmusic-sources:latest \
+              "${BUILD_ARGS[@]}" --progress=plain .
+          fi
           docker image inspect fnmusic-sources:latest \
             --format 'IMAGE {{.Id}} arch={{.Architecture}} os={{.Os}} size={{.Size}}'
-          test "$(docker image inspect fnmusic-sources:latest --format '{{.Architecture}}')" = "amd64"
+          test "$(docker image inspect fnmusic-sources:latest --format '{{.Architecture}}')" = "${TARGET_ARCH}"
 
       - name: Verify image components (v2.7.x)
         run: |
           set -euo pipefail
-          docker run --rm --entrypoint sh fnmusic-sources:latest -c '
+          PLATFORM_ARGS=()
+          if [ "${TARGET_ARCH}" = "arm64" ]; then
+            PLATFORM_ARGS=(--platform linux/arm64)
+          fi
+          docker run --rm "${PLATFORM_ARGS[@]}" --entrypoint sh fnmusic-sources:latest -c '
             test -f /srv/lxserver/server/server/server.js &&
             test -f /srv/lxmusic-service/lxserver_client.py &&
             test -f /srv/webui-service/upgrade.py &&
@@ -91,6 +133,13 @@ jobs:
         run: |
           set -euo pipefail
           ./packaging/fpk/build.sh
+          if [ "${TARGET_ARCH}" = "arm64" ]; then
+            ver="$(head -n1 VERSION | tr -d '[:space:]')"
+            out="dist/fnmusic-ext-${ver}-arm64-full.fpk"
+            mv "$(ls dist/fnmusic-ext-*.fpk | head -1)" "${out}"
+            rm -f dist/*.fpk.sha256
+            ( cd dist && sha256sum "$(basename "${out}")" > "$(basename "${out}").sha256" )
+          fi
           ls -lh dist/
 
       - name: Verify offline fpk
@@ -116,7 +165,7 @@ jobs:
       - name: Upload artifact (local delivery)
         uses: actions/upload-artifact@v4
         with:
-          name: fnmusic-offline-${{ inputs.tag }}
+          name: fnmusic-offline-${{ inputs.tag }}-${{ inputs.arch }}
           path: |
             dist/*.fpk
             dist/*.fpk.sha256
