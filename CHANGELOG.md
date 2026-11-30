@@ -6,6 +6,26 @@
 
 ## [Unreleased]
 
+## [2.7.10] - 2026-11-30
+
+### 修复：洛雪公共歌单（酷我/酷狗/QQ/咪咕）报「歌单加载失败：HTTP 500」
+**现象**（网友反馈，2.7.9）：管理页「播放与推荐 → 公共歌单」，来源选「洛雪内置歌单」、通道选「排行榜」、平台选「酷我」，列表区显示 `歌单加载失败：HTTP 500` + `当前入口没有返回歌单`；换成「网易云音乐」则一切正常。
+
+**根因**：洛雪侧的公共歌单（酷我/酷狗/QQ/咪咕）全部由容器内 `lxserver`（`127.0.0.1:8005`）供数，而 **2.7.5 之后没有任何东西拉起它** —— `supervisord.conf` 的 `[program:lxserver]` 与 `entrypoint.sh` 里的「初始化 lxserver 配置 + 先起 lxserver 再起 lxmusic」这两段，在 `fix(container): 恢复自包含 COPY 版 Dockerfile` 那次改动中被连带删除（那次只为了修 CI 构建，却顺带丢了功能）。于是新装的容器里 8005 没人监听，洛雪发现接口连接被拒 → lxmusic 侧抛异常 → 500。网易走 musicbox（8002），不经过 lxserver，所以「用网易的就可以」。
+
+**为什么有的机器没事**：老容器沿用老镜像，`lxserver` 仍在 supervisor 里跑着（`supervisorctl status` 能看到 `lxserver RUNNING`，uptime 与容器同龄），代码是热更新替换的，所以同一份 2.7.9 会出现「我这台好、他那台不行」。反馈两极分化即源于此。
+
+**修复**：`lxmusic-service` 新增 `lxserver_proc.py`，由唯一消费方自己管理发现层进程：
+
+- 启动时先探活 `/api/status`：老镜像里 supervisor 版 lxserver 已在跑 → 直接复用，**不会重复拉起**；没人跑才 `node index.js` 拉起（`DATA_PATH=/data/lxserver`，缺 `config.js` 时写入回环配置）；
+- 之后每 10s 巡检，进程退出自动重拉（带 30s 退避，避免打转）；停止 lxmusic 时子进程一并回收；
+- `/healthz` 增加 `lxserver` 字段（`managed` / `pid` / `entry_exists`），以后再有人报同类问题，一条 `curl /healthz` 就能定位。
+
+选择在 `lxmusic-service` 里修而不是把 `supervisord.conf` 段补回去，是因为 `container/` 不在热更新白名单内（改它必须重装 fpk），而这里的改动**一次热更新就能修好已经装了 2.7.9 的机器**。镜像构建所需的分发清单（`container/Dockerfile` 的 COPY 行、离线包 CI 的组件自检）已同步补上 `lxserver_proc.py`，全新安装同样正常。
+
+### 说明
+2.7.9 变更记录里「lxserver 从未被拉起…将在后续版本随镜像一并修正」的已知问题由本次修复关闭；同时更正了 `webui-service/app.py` 中「镜像里从来没有 lxserver 段」的说法——它是 2.7.5 的回归，不是设计。
+
 ## [2.7.9] - 2026-11-30
 
 ### 修复：自定义音源在 2.7.8 上无法启用（提示「临时启动 lxserver 失败」）

@@ -46,6 +46,9 @@ from lxserver_client import (
     SUPPORTED_PLATFORMS,
     map_lxserver_song,
 )
+# lxserver 进程守护：镜像里没人拉起 lxserver（supervisord 段在 2.7.5 之后丢失），
+# 由本服务在启动时补拉并看护，详见 lxserver_proc.py 顶部说明。
+from lxserver_proc import LxServerProcess
 
 logger = logging.getLogger("lxmusic_service")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -123,6 +126,8 @@ LXSERVER = LxServerClient(
     timeout=CONF["resolver_timeout"],
     store_path=os.path.join(CONF["data_dir"], "songinfo_store.json"),
 )
+# 公共歌单发现层（lxserver）的进程守护：容器里没有 supervisor 段时由它拉起/自愈。
+LXSERVER_PROC = LxServerProcess(LXSERVER)
 
 UA_PC = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 UA_MOBILE = "Mozilla/5.0 (Linux; Android 12; Pixel 6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
@@ -1853,9 +1858,15 @@ async def lifespan(fastapi_app: FastAPI):
         )
         created = True
     loader = asyncio.create_task(SOURCE_MANAGER.load())
+    # 后台补拉 lxserver：不阻塞 uvicorn 就绪（首次启动 node 要 1~3s），
+    # 就绪后公共歌单的洛雪侧（酷我/酷狗/QQ/咪咕）才拿得到榜单。
+    lx_proc = asyncio.create_task(LXSERVER_PROC.run())
     try:
         yield
     finally:
+        lx_proc.cancel()
+        await asyncio.gather(lx_proc, return_exceptions=True)
+        await LXSERVER_PROC.stop()
         loader.cancel()
         await asyncio.gather(loader, return_exceptions=True)
         await SOURCE_MANAGER.shutdown()
@@ -1893,6 +1904,7 @@ async def healthz():
         "circuit": chain_health_snapshot(),
         "capabilities": source_capabilities(),
         "charts": sorted(_CHARTERS),
+        "lxserver": LXSERVER_PROC.describe(),
     }
 
 

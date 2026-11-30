@@ -113,7 +113,10 @@ jobs:
           fi
           docker run --rm "${PLATFORM_ARGS[@]}" --entrypoint sh fnmusic-sources:latest -c '
             test -f /srv/lxserver/server/server/server.js &&
+            test -f /srv/lxserver/index.js &&
             test -f /srv/lxmusic-service/lxserver_client.py &&
+            test -f /srv/lxmusic-service/lxserver_proc.py &&
+            command -v node >/dev/null &&
             test -f /srv/webui-service/upgrade.py &&
             test -x /usr/local/bin/entrypoint.sh &&
             echo "image components OK"'

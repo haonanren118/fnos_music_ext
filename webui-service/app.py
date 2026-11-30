@@ -212,8 +212,9 @@ _preview_until: dict[str, float] = {}
 #
 # 组内每个 prog 必须是 supervisord.conf 里真实存在的 program 段——
 # 列了不存在的 prog，supervisorctl start 会返回 no such process，
-# 「临时启动」路径会据此回滚整组并报 500（v2.7.8 就栽在这里：
-# lxmusic 曾被写成 ["lxserver", "lxmusic"]，而镜像里从来没有 lxserver 段）。
+# 「临时启动」路径会据此回滚整组并报 500（v2.7.8 就栽在这里）。
+# 洛雪侧只列 lxmusic：它的发现层 lxserver（8005）由 lxmusic-service 自己
+# 拉起并看护（见 lxmusic-service/lxserver_proc.py），不再作为 supervisor 进程。
 # container/test_container.py 有对应断言守着这两张表的一致性。
 PROVIDER_PROGRAMS = {
     "musicdl": ["musicdl"],
