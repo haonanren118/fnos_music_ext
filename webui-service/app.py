@@ -182,7 +182,7 @@ def switch_provider_process(old: str, new: str, keep_musicbox: bool = False) -> 
     """
     actions: list[dict] = []
     if old and old != new:
-        # 停旧：按逆序停止（例如先停 lxmusic 再停 lxserver）
+        # 停旧：按逆序停止（进程组内先停上层、后停其依赖）
         old_progs = reversed(PROVIDER_PROGRAMS.get(old, [old]))
         for prog in old_progs:
             if keep_musicbox and old == "musicbox" and prog == "musicbox":
@@ -191,7 +191,7 @@ def switch_provider_process(old: str, new: str, keep_musicbox: bool = False) -> 
             actions.append({"kind": "process", "program": prog, "op": "stop",
                             "ok": code == 0, "error": "" if code == 0 else out})
     if new:
-        # 起新：按顺序启动（例如先起 lxserver 再起 lxmusic）
+        # 起新：按顺序启动（进程组内先起依赖、后起上层）
         new_progs = PROVIDER_PROGRAMS.get(new, [new])
         for prog in new_progs:
             code, out = supervisorctl("start", prog)
@@ -208,11 +208,17 @@ def switch_provider_process(old: str, new: str, keep_musicbox: bool = False) -> 
 PREVIEW_TTL = 300.0
 _preview_until: dict[str, float] = {}
 
-# 音源 -> supervisor 进程组（#55：lxmusic 依赖 lxserver 发现层，须先起后停）
+# 音源 -> supervisor 进程组（组内按依赖顺序起、按逆序停）
+#
+# 组内每个 prog 必须是 supervisord.conf 里真实存在的 program 段——
+# 列了不存在的 prog，supervisorctl start 会返回 no such process，
+# 「临时启动」路径会据此回滚整组并报 500（v2.7.8 就栽在这里：
+# lxmusic 曾被写成 ["lxserver", "lxmusic"]，而镜像里从来没有 lxserver 段）。
+# container/test_container.py 有对应断言守着这两张表的一致性。
 PROVIDER_PROGRAMS = {
     "musicdl": ["musicdl"],
     "musicbox": ["musicbox"],
-    "lxmusic": ["lxserver", "lxmusic"],
+    "lxmusic": ["lxmusic"],
 }
 PROVIDER_PROGRAM = {"musicdl": "musicdl", "musicbox": "musicbox", "lxmusic": "lxmusic"}  # 兼容单名引用
 PROVIDER_HEALTH = {"musicdl": CONF["musicdl_url"], "musicbox": CONF["musicbox_url"], "lxmusic": CONF["lx_url"]}

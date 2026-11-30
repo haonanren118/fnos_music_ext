@@ -2,6 +2,7 @@
 
 不依赖 docker：entrypoint 用假的 supervisord/supervisorctl 走真 shell 逻辑。
 """
+import ast
 import configparser
 import os
 import re
@@ -336,3 +337,31 @@ def test_dockerfile_copies_proxy_modules_imported_by_services():
                 mod = f"proxy/{m.group(1)}.py"
                 assert mod in copied, f"{service_dir}/{py.name} import {mod}，Dockerfile 需 COPY 进镜像"
                 assert f"!{mod}" in ignore, f"{mod} 被 .dockerignore 排除，构建上下文拿不到"
+
+
+def test_webui_provider_programs_exist_in_supervisord(supervisord_conf):
+    """音源进程组里的每个 prog 都必须在 supervisord.conf 里真实存在。
+
+    回归：v2.7.8 把 lxmusic 写成 ["lxserver", "lxmusic"]，而镜像从来没有
+    [program:lxserver] 段 —— supervisorctl start lxserver 必失败，
+    「临时启动」路径据此回滚整组并返回 500，表现为自定义源无法启用
+    （「临时启动 lxserver 失败」）。两张表必须由断言守住一致性。
+    """
+    src = (REPO_ROOT / "webui-service" / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    mapping = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "PROVIDER_PROGRAMS" for t in node.targets
+        ):
+            mapping = ast.literal_eval(node.value)
+    assert mapping, "webui-service/app.py 中未找到 PROVIDER_PROGRAMS"
+    programs = {s.split(":", 1)[1] for s in supervisord_conf.sections() if s.startswith("program:")}
+    for provider, group in mapping.items():
+        assert group, f"{provider} 的进程组为空"
+        for prog in group:
+            assert prog in programs, (
+                f"PROVIDER_PROGRAMS[{provider!r}] 含 {prog!r}，但 supervisord.conf 没有 "
+                f"[program:{prog}] 段（实际有：{sorted(programs)}）"
+            )
+
