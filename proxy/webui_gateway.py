@@ -1140,9 +1140,13 @@ RELEASE_MIRRORS = (
     "https://gh-proxy.com/",
 )
 HOTFIX_FETCH_BUDGET = 24.0      # 单次拉包总预算（秒），必须明显小于 nginx 的 60s
-HOTFIX_CHANNEL_TIMEOUT = 8.0    # 单个通道的 connect+read 上限（38KB 包足够）
+HOTFIX_CHANNEL_TIMEOUT = 6.0    # 单个反代通道的 connect+read 上限（38KB 包足够）
+HOTFIX_DIRECT_TIMEOUT = 6.0     # 直连上限；实测直连要么 1-3s 成功，要么一直挂到超时
 _MIRROR_LAST_OK: "list[str]" = []   # 上次成功的通道，下次排到队首（进程内记忆）
 _MIRROR_LOCK = threading.Lock()
+# 直连是否还值得先试。国内常见情况是 release-assets 建连挂死（不是立即拒绝），
+# 每个包白吃 6s、tar+sha 两次就是 12s。失败一次就降级到最后，避免重复空等。
+_DIRECT_STATE = {"ok": True}
 
 
 def _remaining(deadline: float, cap: float = HOTFIX_CHANNEL_TIMEOUT) -> float:
@@ -1151,24 +1155,38 @@ def _remaining(deadline: float, cap: float = HOTFIX_CHANNEL_TIMEOUT) -> float:
 
 
 def _channel_order() -> "list[str]":
-    """直连优先，其次上次成功的通道，再次其余反代；空串代表直连。"""
+    """通道顺序：直连（还值得试时）→ 上次成功的反代 → 其余反代 → 直连兜底。
+
+    直连一旦超时过就沉到最后：反代能出包时没必要再等一次直连超时；
+    但保留它在队尾，反代全挂而网络恰好恢复时仍能救回来。
+    """
     with _MIRROR_LOCK:
         ok = list(_MIRROR_LAST_OK)
-    order = [""]
+        direct_ok = _DIRECT_STATE["ok"]
+    order = [""] if direct_ok else []
     for m in ok + list(RELEASE_MIRRORS):
         if m and m not in order:
             order.append(m)
+    if not direct_ok:
+        order.append("")
     return order
 
 
 def _remember_channel(prefix: str) -> None:
     if not prefix:
+        with _MIRROR_LOCK:
+            _DIRECT_STATE["ok"] = True
         return
     with _MIRROR_LOCK:
         if prefix in _MIRROR_LAST_OK:
             _MIRROR_LAST_OK.remove(prefix)
         _MIRROR_LAST_OK.insert(0, prefix)
         del _MIRROR_LAST_OK[3:]
+
+
+def _forget_direct() -> None:
+    with _MIRROR_LOCK:
+        _DIRECT_STATE["ok"] = False
 
 
 def _download_multi_channel(plain_url: str, token: str, deadline: float,
@@ -1185,10 +1203,13 @@ def _download_multi_channel(plain_url: str, token: str, deadline: float,
             break
         url = prefix + plain_url if prefix else plain_url
         label = "github直连" if not prefix else prefix.rstrip("/")
+        cap = HOTFIX_CHANNEL_TIMEOUT if prefix else HOTFIX_DIRECT_TIMEOUT
         try:
-            raw = _http_download(url, token, timeout=_remaining(deadline))
+            raw = _http_download(url, token, timeout=_remaining(deadline, cap))
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{label}: {exc}")
+            if not prefix:
+                _forget_direct()   # 直连不通，后续包不再先等它
             print(f"[hotfix] {what} via {label} failed: {exc}", file=sys.stderr)
             continue
         if not raw:

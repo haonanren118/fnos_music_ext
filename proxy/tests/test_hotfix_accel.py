@@ -43,6 +43,7 @@ def _sha_line(pkg: bytes) -> bytes:
 @pytest.fixture(autouse=True)
 def _reset_mirror_memory(monkeypatch):
     monkeypatch.setattr(_MOD, "_MIRROR_LAST_OK", [])
+    monkeypatch.setattr(_MOD, "_DIRECT_STATE", {"ok": True})
 
 
 def test_direct_fail_falls_back_to_mirror(monkeypatch):
@@ -111,15 +112,33 @@ def test_channel_order_prefers_last_success():
     _MOD._remember_channel("https://gh-proxy.com/")
     _MOD._remember_channel("https://ghfast.top/")
     order = _MOD._channel_order()
-    assert order[0] == "", "直连应始终排第一"
+    assert order[0] == "", "直连可用时应排第一"
     assert order[1] == "https://ghfast.top/", "最近成功的通道应排到直连之后"
     assert len(order) == 1 + len(_MOD.RELEASE_MIRRORS)
+
+
+def test_direct_is_demoted_after_timeout(monkeypatch):
+    """直连超时一次后必须沉到队尾：否则 tar 和 sha 各空等一次，白耗十几秒。"""
+    pkg = _make_pkg()
+
+    def fake_download(url, token="", timeout=8.0):
+        if url.startswith("https://github.com/"):
+            raise OSError("The read operation timed out")
+        return _sha_line(pkg) if url.endswith(".sha256") else pkg
+
+    monkeypatch.setattr(_MOD, "_http_download", fake_download)
+    _MOD._fetch_hotfix_package("2.7.11")
+
+    order = _MOD._channel_order()
+    assert order[0] != "", "直连刚失败过，不该继续排第一"
+    assert order[-1] == "", "直连应降到队尾兜底"
 
 
 def test_remaining_is_clamped_to_positive():
     """预算耗尽时超时必须兜到 1s，不能让 urlopen 收到非正数。"""
     assert _MOD._remaining(time.monotonic() - 100) == 1.0
     assert _MOD._remaining(time.monotonic() + 100) == _MOD.HOTFIX_CHANNEL_TIMEOUT
-    # 通道超时必须小于系统网关阈值，否则又会变成 504
-    assert _MOD.HOTFIX_CHANNEL_TIMEOUT * 2 < 60
+    # 各段超时必须明显小于系统网关阈值，否则又会变成 504
+    assert _MOD.HOTFIX_DIRECT_TIMEOUT < 60
     assert _MOD.HOTFIX_FETCH_BUDGET < 60
+    assert _MOD.HOTFIX_FETCH_BUDGET + 10 < 60
