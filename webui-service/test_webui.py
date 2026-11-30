@@ -773,26 +773,31 @@ def test_public_musicbox_needed_helper():
 
 
 def test_provider_programs_mapping():
-    assert webui.PROVIDER_PROGRAMS["lxmusic"] == ["lxserver", "lxmusic"]
+    # v2.7.9：洛雪的音源进程组恢复为单进程。2.7.8 曾写成 ["lxserver", "lxmusic"]，
+    # 但镜像里只有 musicdl/musicbox/lxmusic/webui 四个 supervisor 程序，
+    # supervisorctl start lxserver 必然 no such process —— 「临时启动」据此整组回滚
+    # 并返回 500，自定义音源因此无法启用。组内进程名的存在性由
+    # container/test_container.py 的断言守住（两张表必须一致）。
+    assert webui.PROVIDER_PROGRAMS["lxmusic"] == ["lxmusic"]
     assert webui.PROVIDER_PROGRAMS["musicbox"] == ["musicbox"]
     assert webui.PROVIDER_PROGRAMS["musicdl"] == ["musicdl"]
 
 
-def test_switch_provider_process_multi_program(env_file, svctl):
-    # musicbox -> lxmusic：停 musicbox，按序起 lxserver 再起 lxmusic
+def test_switch_provider_process_order(env_file, svctl):
+    # musicbox -> lxmusic：先停旧、再起新（单进程组，见 test_provider_programs_mapping）
     actions = webui.switch_provider_process("musicbox", "lxmusic")
     assert [(a["op"], a["program"]) for a in actions] == [
-        ("stop", "musicbox"), ("start", "lxserver"), ("start", "lxmusic"),
+        ("stop", "musicbox"), ("start", "lxmusic"),
     ]
-    # lxmusic -> musicbox：逆序停（先 lxmusic 再 lxserver）
+    # lxmusic -> musicbox：同样先停旧再起新
     actions = webui.switch_provider_process("lxmusic", "musicbox")
     assert [(a["op"], a["program"]) for a in actions] == [
-        ("stop", "lxmusic"), ("stop", "lxserver"), ("start", "musicbox"),
+        ("stop", "lxmusic"), ("start", "musicbox"),
     ]
     # 常驻保活：切离 musicbox 不停其进程
     actions = webui.switch_provider_process("musicbox", "lxmusic", keep_musicbox=True)
     assert [(a["op"], a["program"]) for a in actions] == [
-        ("start", "lxserver"), ("start", "lxmusic"),
+        ("start", "lxmusic"),
     ]
 
 
