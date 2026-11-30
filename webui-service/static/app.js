@@ -1390,6 +1390,26 @@ async function startUpgrade() {
 /* 直接消费 make_hotfix.sh 产出的 .hotfix.json（host-hotfix 端点请求体原样）。 */
 let hotfixPlan = null;  // 当前选中的 {version, files:[...], restart:[...]}
 
+/* 在线更新的失败文案可读化。
+   504 不是更新器返回的，是飞牛系统 nginx 等宿主网关去 GitHub 拉包超时后
+   自己吐的 HTML 页；前端 body 解析不到 error 字段，只能显示裸状态码。
+   对用户来说「HTTP 504」毫无行动指引，这里翻译成下一步该做什么。 */
+function explainOnlineUpdateError(msg) {
+  const m = String(msg || "");
+  if (/\b504\b/.test(m)) {
+    return "系统网关等待超时（504）：NAS 直连 GitHub 拉包被卡住。" +
+      "请改用下方「手动安装（高级）」，选 fnmusic-ext-<版本>-hotfix.json 上传，同样能升到该版本。";
+  }
+  if (/\b502\b/.test(m)) {
+    return "拉取失败（502）：所有下载通道都不通。" +
+      "可稍后重试，或直接用下方「手动安装（高级）」上传 hotfix.json。";
+  }
+  if (/Failed to fetch|NetworkError|Network Error|load failed/i.test(m)) {
+    return "请求未完成：网络或网关中断。可稍后重试，或改用「手动安装（高级）」。";
+  }
+  return m;
+}
+
 function setupHotfix() {
   const pick = $("#hotfix-pick");
   const file = $("#hotfix-file");
@@ -1455,9 +1475,10 @@ function setupHotfix() {
           toast("更新失败", "fail");
         }
       } catch (exc) {
+        const hint = explainOnlineUpdateError(exc.message);
         res.className = "report fail";
-        res.innerHTML = `<div class="fail">✗ 更新异常：${exc.message}</div>`;
-        toast("更新异常：" + exc.message, "fail");
+        res.innerHTML = `<div class="fail">✗ 更新异常：${esc(hint)}</div>`;
+        toast("更新异常：请查看下方提示", "fail");
       } finally {
         onlineBtn.disabled = false;
         onlineBtn.textContent = "更新";

@@ -1101,13 +1101,13 @@ def _gateway_github_token() -> str:
     return ""
 
 
-def _http_get_json(url: str, token: str = "") -> "dict | None":
+def _http_get_json(url: str, token: str = "", timeout: float = 6.0) -> "dict | None":
     headers = {"User-Agent": "fnmusic-ext", "Accept": "application/vnd.github+json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             obj = json.loads(r.read().decode("utf-8"))
     except Exception as exc:  # noqa: BLE001 —— 404 / 限流 / 空响应一律视为"不可用"
         print(f"[hotfix] GET {url} failed: {exc}", file=sys.stderr)
@@ -1115,13 +1115,89 @@ def _http_get_json(url: str, token: str = "") -> "dict | None":
     return obj if isinstance(obj, dict) else None
 
 
-def _http_download(url: str, token: str = "") -> bytes:
+def _http_download(url: str, token: str = "", timeout: float = 8.0) -> bytes:
     headers = {"User-Agent": "fnmusic-ext"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
+
+
+# ── 热更新下载加速 ───────────────────────────────────────────────────────────
+# 为什么需要：在线热更新是「宿主网关同步去 GitHub 拉包」，而国内多数机器直连
+# release-assets.githubusercontent.com 会卡在建立连接（api.github.com 通不等于
+# 下载域通），把请求拖过系统 nginx 的 60s 阈值，页面就只剩一句「HTTP 504」。
+#
+# 做法：按「直连 → 国内反代」依次尝试，总预算 HOTFIX_FETCH_BUDGET 秒硬性截断。
+# 关键点是『一定能返回』——哪怕全失败，也要在预算内返回结构化 502 与可读原因，
+# 让用户能照着提示改用手动安装，而不是对着 504 猜。
+#
+# 只收实测能回源的两个反代：ghproxy.net / gh.llkk.cc / github.moeyy.xyz
+# 在本网实测 10s 无响应，放进列表只会白吃预算。
+RELEASE_MIRRORS = (
+    "https://ghfast.top/",
+    "https://gh-proxy.com/",
+)
+HOTFIX_FETCH_BUDGET = 24.0      # 单次拉包总预算（秒），必须明显小于 nginx 的 60s
+HOTFIX_CHANNEL_TIMEOUT = 8.0    # 单个通道的 connect+read 上限（38KB 包足够）
+_MIRROR_LAST_OK: "list[str]" = []   # 上次成功的通道，下次排到队首（进程内记忆）
+_MIRROR_LOCK = threading.Lock()
+
+
+def _remaining(deadline: float, cap: float = HOTFIX_CHANNEL_TIMEOUT) -> float:
+    """本通道可用的超时：留 1s 下限，避免 urlopen 收到 <=0 抛 ValueError。"""
+    return max(1.0, min(cap, deadline - time.monotonic()))
+
+
+def _channel_order() -> "list[str]":
+    """直连优先，其次上次成功的通道，再次其余反代；空串代表直连。"""
+    with _MIRROR_LOCK:
+        ok = list(_MIRROR_LAST_OK)
+    order = [""]
+    for m in ok + list(RELEASE_MIRRORS):
+        if m and m not in order:
+            order.append(m)
+    return order
+
+
+def _remember_channel(prefix: str) -> None:
+    if not prefix:
+        return
+    with _MIRROR_LOCK:
+        if prefix in _MIRROR_LAST_OK:
+            _MIRROR_LAST_OK.remove(prefix)
+        _MIRROR_LAST_OK.insert(0, prefix)
+        del _MIRROR_LAST_OK[3:]
+
+
+def _download_multi_channel(plain_url: str, token: str, deadline: float,
+                            what: str) -> bytes:
+    """对同一个 GitHub 地址按通道顺序重试，返回首个成功的字节流。
+
+    plain_url 必须是 https://github.com/... 的原始地址（反代靠前缀拼接）。
+    全部失败抛 _HotfixFetchError，错误里带每个通道的原因，便于用户侧排查。
+    """
+    errors: "list[str]" = []
+    for prefix in _channel_order():
+        if deadline - time.monotonic() <= 1.0:
+            errors.append("时间预算耗尽")
+            break
+        url = prefix + plain_url if prefix else plain_url
+        label = "github直连" if not prefix else prefix.rstrip("/")
+        try:
+            raw = _http_download(url, token, timeout=_remaining(deadline))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{label}: {exc}")
+            print(f"[hotfix] {what} via {label} failed: {exc}", file=sys.stderr)
+            continue
+        if not raw:
+            errors.append(f"{label}: 空响应")
+            continue
+        _remember_channel(prefix)
+        print(f"[hotfix] {what} via {label} OK ({len(raw)} B)", file=sys.stderr)
+        return raw
+    raise _HotfixFetchError(f"{what}：{'；'.join(errors[-4:])}")
 
 
 def _find_hotfix_assets(release: dict, target: str) -> "tuple[str | None, str | None]":
@@ -1144,35 +1220,74 @@ def _find_hotfix_assets(release: dict, target: str) -> "tuple[str | None, str | 
 def _fetch_hotfix_package(target: str) -> dict:
     """拉取并校验目标版本的热更新包，返回 {"files": {rel: bytes}, "restart": [...]}。
 
-    任一源找不到包 / 校验失败都抛 _HotfixFetchError；调用方转成 502。
+    取包顺序（任一步成功即止）：
+      1) 按资产命名规范直接拼官方 release 路径，走「直连 + 国内反代」多通道。
+         不先查 API —— api.github.com 在部分网络下单次就要十几秒，正是把请求
+         拖过系统网关阈值的元凶之一。
+      2) 全通道失败才查 release 元数据（GitHub → Gitee）拿真实 asset 地址，
+         兼容「资产改名」或私有仓库需要令牌的情况。
+    校验：只要拿到官方 .sha256 就必须逐字节对上；对不上直接拒绝应用，绝不降级。
+
+    任何失败都抛 _HotfixFetchError，调用方转成 502 并带可读原因。
     """
     token = _gateway_github_token()
-    tar_url = sha_url = None
-    # 1) GitHub（带 Bearer 提额）；2) 失败回退 Gitee 镜像
-    try:
-        rel = _http_get_json(
-            f"https://api.github.com/repos/{_AUTO_GH[0]}/{_AUTO_GH[1]}/releases/tags/v{target}",
-            token)
-        if rel:
-            tar_url, sha_url = _find_hotfix_assets(rel, target)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[hotfix] github lookup v{target} failed: {exc}", file=sys.stderr)
-    if not tar_url:
-        try:
-            rel = _http_get_json(
-                f"https://gitee.com/api/v5/repos/{_AUTO_GITEE[0]}/{_AUTO_GITEE[1]}/releases/tags/v{target}")
-            if rel:
-                tar_url, sha_url = _find_hotfix_assets(rel, target)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[hotfix] gitee lookup v{target} failed: {exc}", file=sys.stderr)
-    if not tar_url:
-        raise _HotfixFetchError(f"GitHub / Gitee 均未找到 v{target} 的热更新包")
+    deadline = time.monotonic() + HOTFIX_FETCH_BUDGET
+    name = f"fnmusic-ext-{target}-hotfix.tar.gz"
+    base = f"https://github.com/{_AUTO_GH[0]}/{_AUTO_GH[1]}/releases/download/v{target}"
 
-    raw = _http_download(tar_url, token)
-    if sha_url:
-        expected = _http_download(sha_url, token).decode("utf-8").split()[0].strip().lower()
+    raw: "bytes | None" = None
+    sha_raw: "bytes | None" = None
+    why: "list[str]" = []
+
+    # 1) 直拼路径：省掉一次 API 往返，直接打各个下载通道
+    try:
+        raw = _download_multi_channel(f"{base}/{name}", token, deadline, "热更新包")
+        sha_raw = _download_multi_channel(f"{base}/{name}.sha256", token, deadline,
+                                          "sha256 清单")
+    except _HotfixFetchError as exc:
+        why.append(str(exc))
+        print(f"[hotfix] 直拼路径失败，回退 API 查资产：{exc}", file=sys.stderr)
+
+    # 2) 兜底：按 release 元数据里的真实地址再试
+    if raw is None:
+        for api_url, is_gitee in (
+            (f"https://api.github.com/repos/{_AUTO_GH[0]}/{_AUTO_GH[1]}"
+             f"/releases/tags/v{target}", False),
+            (f"https://gitee.com/api/v5/repos/{_AUTO_GITEE[0]}/{_AUTO_GITEE[1]}"
+             f"/releases/tags/v{target}", True),
+        ):
+            rel_obj = _http_get_json(api_url, "" if is_gitee else token)
+            if not isinstance(rel_obj, dict):
+                continue
+            tar_url, sha_url = _find_hotfix_assets(rel_obj, target)
+            if not tar_url:
+                continue
+            try:
+                if is_gitee:
+                    raw = _http_download(tar_url, "", timeout=_remaining(deadline))
+                    if raw and sha_url:
+                        sha_raw = _http_download(sha_url, "", timeout=_remaining(deadline))
+                else:
+                    raw = _download_multi_channel(tar_url, token, deadline, "热更新包(API)")
+                    if raw and sha_url:
+                        sha_raw = _download_multi_channel(sha_url, token, deadline,
+                                                         "sha256 清单(API)")
+                if raw:
+                    break
+            except Exception as exc:  # noqa: BLE001
+                why.append(f"{'Gitee' if is_gitee else 'GitHub'} API 地址：{exc}")
+                raw = None
+                continue
+
+    if not raw:
+        raise _HotfixFetchError(
+            "；".join(why[-2:]) or f"v{target} 热更新包所有通道均不可用")
+
+    if sha_raw:
+        expected = sha_raw.decode("utf-8", "replace").split()[0].strip().lower()
         if _sha256_of(raw) != expected:
-            raise _HotfixFetchError("热更新包 sha256 与官方 .sha256 不符")
+            raise _HotfixFetchError(
+                "热更新包 sha256 与官方 .sha256 不符（已拒绝应用：可能是镜像篡改或文件损坏）")
 
     files: "dict[str, bytes]" = {}
     restart: list = []
