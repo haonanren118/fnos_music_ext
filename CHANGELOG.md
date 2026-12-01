@@ -6,6 +6,50 @@
 
 ## [Unreleased]
 
+## [2.7.13] - 2026-12-01
+
+### 修复：「完整包」在升级安装时根本没有替换镜像（网友装完整包仍「歌单加载失败：HTTP 500」）
+
+**现象**（2026-12-01 反馈）：网友已经装了完整包（离线版 fpk），管理页选酷我拉歌单依旧报
+`歌单加载失败：HTTP 500`，网易正常。而维护者本机一切正常。
+
+**根因**：`ensure_base_image.sh` 的离线快路径判断的是「本地**有没有** `fnmusic-sources:latest`」，
+而不是「本地这一份是不是本包里带的那一份」：
+
+```sh
+if ${DOCKER_CMD} image inspect fnmusic-sources:latest >/dev/null 2>&1; then
+    log_info "镜像本地已存在，直接复用。"   # ← 打包进 fpk 的 images/fnmusic-sources.tar 从此再也不会被 load
+    exit 0
+fi
+```
+
+于是**只要机器上装过任何一个旧版本，之后每一次「完整包」安装都只换了 `repo/` 里的代码，
+镜像还是装机那天那份**（repo 走 bind mount，会让人误以为整个安装都更新了）。后果是所有镜像内的
+东西——`/srv/*`、`supervisord.conf`、`entrypoint.sh`、apt/pip 依赖——永久冻结在旧版。
+
+公共歌单正是被这一点打穿：`lxserver`（发现层）是 2.7.5 之后才进镜像的，更早的镜像里
+**根本没有 `/srv/lxserver`**，`lxserver_proc.py` 只会打一句
+`未找到 /srv/lxserver，跳过 lxserver 自启`，8005 无人监听 → 洛雪侧榜单 500；
+网易走 musicbox（8002）不经过它，所以「网易可以」。老机器上 `supervisorctl status`
+还能看到 `lxserver RUNNING`，仅仅是因为那份老镜像的 `supervisord.conf` 里还留着 `[program:lxserver]`。
+
+**修复**（`ensure_base_image.sh`）：
+
+- 快路径改为**比对 image ID**：从内置包里读 `manifest.json` 的 `Config` 摘要（tar 未压缩，
+  只读开头几 KB），与 `docker image inspect` 的 `.Id` 相同才跳过 load；不同就加载本包的镜像。
+- 新增**架构守卫**：`manifest` 里 `platform=all`，x86_64 / arm64 两个完整包可以互装。
+  装错架构时不再把能跑的镜像换成跑不起来的（容器会 exec format error）——已有镜像则保留并提示，
+  全新安装则明确报错让用户换对应架构的包。
+- 在线包（不含 `images/`）行为不变：本地镜像仍是唯一来源，直接复用。
+
+**网友侧临时恢复**（不改代码，1~2 分钟）：
+
+```sh
+REPO=$(docker inspect fnmusic-sources --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}')
+docker load -i "$REPO/images/fnmusic-sources.tar"
+cd "$REPO" && docker compose up -d --force-recreate --no-build
+```
+
 ## [2.7.12] - 2026-11-30
 
 ### 优化：在线热更新直连失败后不再重复空等（2.7.11 的实测收尾）

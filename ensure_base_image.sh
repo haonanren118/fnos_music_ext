@@ -101,15 +101,82 @@ persist_base_image() {
 OFFLINE_LOG="/tmp/fnmusic_offline.log"
 olog() { echo "[$(date '+%F %T')] $*" >> "${OFFLINE_LOG}" 2>/dev/null || true; }
 
-# 快路径：镜像已在本地（历史构建或上次加载）→ 秒级返回，零网络零 IO
-if ${DOCKER_CMD} image inspect fnmusic-sources:latest >/dev/null 2>&1; then
-    olog "image fnmusic-sources:latest already present, skip load"
-    log_info "镜像 fnmusic-sources:latest 本地已存在，直接复用。"
-    persist_base_image "fnmusic-sources:latest"
-    exit 0
+OFFLINE_TAR="${BASE_DIR}/images/fnmusic-sources.tar"
+
+# 内置镜像包身份：docker save 的 manifest.json 是包内第一个条目，config blob 紧随其后，
+# 两者都只读开头几 KB（tar 是未压缩的），不解压整个 1.2GB 包。
+offline_image_id() {
+    local id
+    id="$(tar -xOf "$1" manifest.json 2>/dev/null \
+        | python3 -c 'import sys,json;print(((json.load(sys.stdin)[0].get("Config") or "").split("/")[-1]).split(".")[0])' 2>/dev/null || true)"
+    printf '%s' "${id}"
+}
+
+offline_image_arch() {
+    local tar_path="$1" img_id="$2" blob arch
+    [ -n "${img_id}" ] || return 0
+    for blob in "blobs/sha256/${img_id}" "${img_id}.json" "${img_id}"; do
+        arch="$(tar -xOf "${tar_path}" "${blob}" 2>/dev/null \
+            | python3 -c 'import sys,json;print(json.load(sys.stdin).get("architecture",""))' 2>/dev/null || true)"
+        if [ -n "${arch}" ]; then printf '%s' "${arch}"; return 0; fi
+    done
+}
+
+local_image_id() {
+    ${DOCKER_CMD} image inspect fnmusic-sources:latest --format '{{.Id}}' 2>/dev/null | sed 's/^sha256://'
+}
+
+TAR_ID=""
+TAR_ARCH=""
+if [ -f "${OFFLINE_TAR}" ]; then
+    TAR_ID="$(offline_image_id "${OFFLINE_TAR}")"
+    TAR_ARCH="$(offline_image_arch "${OFFLINE_TAR}" "${TAR_ID}")"
 fi
 
-OFFLINE_TAR="${BASE_DIR}/images/fnmusic-sources.tar"
+# 快路径：**只有本地镜像与内置镜像包是同一份（image ID 相同）才跳过**。
+# 旧版这里只判断「本地有没有 fnmusic-sources:latest」，于是所有升级安装都永远停在
+# 装机那天的老镜像上（repo 代码走 bind mount 会更新，镜像里的 /srv、supervisord.conf、
+# entrypoint、依赖全都不动），「完整包」名不副实。典型事故：2.7.0 及更早的镜像里
+# 根本没有 /srv/lxserver（公共歌单发现层是后来才进镜像的），装完完整包照样
+# 「酷我 500、网易正常」——lxserver_proc 只会在日志里打一句「未找到 /srv/lxserver，跳过」。
+if ${DOCKER_CMD} image inspect fnmusic-sources:latest >/dev/null 2>&1; then
+    if [ ! -f "${OFFLINE_TAR}" ]; then
+        # 在线包不含内置镜像：本地镜像已是唯一来源，沿用
+        olog "image present, no bundled tar (online package), skip load"
+        log_info "镜像 fnmusic-sources:latest 本地已存在，本包不含内置镜像，直接复用。"
+        persist_base_image "fnmusic-sources:latest"
+        exit 0
+    fi
+    LOCAL_ID="$(local_image_id)"
+    if [ -n "${LOCAL_ID}" ] && [ "${LOCAL_ID}" = "${TAR_ID}" ]; then
+        olog "image identical (${LOCAL_ID}), skip load"
+        log_info "本地镜像与内置镜像包一致（${LOCAL_ID:0:12}），跳过加载。"
+        persist_base_image "fnmusic-sources:latest"
+        exit 0
+    fi
+    log_info "本地镜像（${LOCAL_ID:0:12}）与内置镜像包（${TAR_ID:0:12}）不一致，加载内置镜像。"
+    olog "image differs: local=${LOCAL_ID:-none} bundled=${TAR_ID:-unknown}"
+fi
+
+# 架构守卫：manifest 里 platform=all，x86/ARM 两个完整包都能装到任意机器上；
+# 装错架构时不能把能跑的镜像换成跑不起来的（exec format error）。
+HOST_ARCH="$(uname -m)"
+case "${HOST_ARCH}" in
+    x86_64|amd64) HOST_ARCH="amd64" ;;
+    aarch64|arm64) HOST_ARCH="arm64" ;;
+esac
+if [ -f "${OFFLINE_TAR}" ] && [ -n "${TAR_ARCH}" ] && [ "${TAR_ARCH}" != "${HOST_ARCH}" ]; then
+    olog "arch mismatch: bundled=${TAR_ARCH} host=${HOST_ARCH}"
+    if ${DOCKER_CMD} image inspect fnmusic-sources:latest >/dev/null 2>&1; then
+        log_warn "内置镜像包是 ${TAR_ARCH} 版，本机是 ${HOST_ARCH}：装错了架构的完整包，保留现有镜像。"
+        log_warn "请下载 ${HOST_ARCH} 版完整包重装（当前镜像可继续使用）。"
+        persist_base_image "fnmusic-sources:latest"
+        exit 0
+    fi
+    log_err "内置镜像包是 ${TAR_ARCH} 版，本机是 ${HOST_ARCH}，无法使用。请下载 ${HOST_ARCH} 版完整包。"
+    exit 1
+fi
+
 if [ -f "${OFFLINE_TAR}" ]; then
     olog "offline load start: ${OFFLINE_TAR} ($(stat -c%s "${OFFLINE_TAR}" 2>/dev/null || echo '?') bytes)"
     log_info "离线模式：从内置镜像包加载 fnmusic-sources:latest（无需联网）..."
