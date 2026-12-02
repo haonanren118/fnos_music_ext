@@ -440,6 +440,10 @@ def base_image_bindir(tmp_path: Path) -> Path:
     (bindir / "sudo").write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
     (bindir / "sudo").chmod(0o755)
     write_stub(bindir, "docker", DOCKER_STUB)
+    # 2.7.13 起脚本用 `uname -m` 做架构守卫。沙箱 PATH 里没有 uname（真实命令也不该
+    # 被读到，否则结论随 runner 架构漂移），给一个固定答案让用例与机器无关。
+    write_stub(bindir, "uname",
+               'case "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac\n')
     return bindir
 
 
