@@ -8,6 +8,7 @@ import asyncio
 import json
 import re
 import shutil
+import signal
 import sys
 from pathlib import Path
 
@@ -268,12 +269,16 @@ class FakeReader:
 class FakeStdin:
     def __init__(self, sink: list):
         self.sink = sink
+        self.closed = False
 
     def write(self, data: bytes):
         self.sink.append(data)
 
     async def drain(self):
         return None
+
+    def close(self):
+        self.closed = True
 
 
 class FakeProc:
@@ -284,6 +289,8 @@ class FakeProc:
         self.stdin = FakeStdin(self.lines_in)
         self.returncode = None
         self.spawn_args = None
+        self.pid = 424242
+        self.signals: list[int] = []
 
     def terminate(self):
         self.returncode = 0
@@ -294,6 +301,14 @@ class FakeProc:
         self.returncode = -9
         self.stdout.eof()
         self.stderr.eof()
+
+    def send_signal(self, sig):
+        # SIGTERM → terminate，SIGKILL → kill：与真实子进程语义一致
+        self.signals.append(int(sig))
+        if int(sig) == signal.SIGKILL:
+            self.kill()
+        else:
+            self.terminate()
 
     async def wait(self):
         return self.returncode
@@ -865,3 +880,92 @@ def test_reap_orphan_bridges_skips_own_children(tmp_path, monkeypatch):
     monkeypatch.setattr(_os, "kill", lambda pid, sig: (_ for _ in ()).throw(AssertionError("must not kill")))
     monkeypatch.setattr(sr.os, "getpid", lambda: 777)
     assert sr.reap_orphan_bridges(bridge_path=bridge, proc_root=proc) == []
+
+
+# ------------------------------------------------- 结束整棵进程树（issue #61）
+
+async def _started_runtime(tmp_path, fake_spawn):
+    """拉起 UserSource 并喂 inited 事件，返回 (runtime, proc)。"""
+    rt = _new_runtime(tmp_path)
+
+    async def feeder():
+        while not fake_spawn:
+            await asyncio.sleep(0.001)
+        fake_spawn[0].stdout.feed(_inited_line())
+
+    feed_task = asyncio.create_task(feeder())
+    await rt.start()
+    await feed_task
+    return rt, fake_spawn[0]
+
+def test_stop_closes_stdin_and_ends_bridge(fake_spawn, tmp_path):
+    """切源/试运行必须真正收掉 bridge：先关 stdin（EOF 自杀），进程确实结束。"""
+    async def run():
+        rt, proc = await _started_runtime(tmp_path, fake_spawn)
+        await rt.stop()
+        assert proc.stdin.closed is True
+        assert proc.returncode is not None
+
+    asyncio.run(run())
+
+
+def test_stop_signals_bridge_process_group(fake_spawn, tmp_path, monkeypatch):
+    """POSIX 下按进程组收树：nodejs_wheel 垫片不转发信号，只打 proc 会漏真 node。
+
+    容器里 /usr/local/bin/node 是 Python 垫片，它 subprocess.run 再起真 node；
+    垫片被 SIGTERM 打死后真 node 被托孤，继续按旧脚本内存服务（改了不生效）。
+    """
+    monkeypatch.setattr(sr, "_HAS_PROC_GROUPS", True)
+    monkeypatch.setattr(sr.os, "getpgid", lambda pid: pid)  # start_new_session → pgid == pid
+    group_signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(sr.os, "killpg", lambda pgid, sig: group_signals.append((pgid, sig)))
+
+    async def run():
+        rt, proc = await _started_runtime(tmp_path, fake_spawn)
+        await rt.stop()
+        return proc
+
+    proc = asyncio.run(run())
+    assert group_signals == [(proc.pid, signal.SIGTERM)]
+    assert proc.signals == []          # 组内已覆盖，不再单发
+
+
+def test_stop_falls_back_to_single_signal_without_own_group(fake_spawn, tmp_path, monkeypatch):
+    """拿不到自属进程组（旧进程/Windows）时退回单进程信号，绝不 killpg 本进程组。"""
+    monkeypatch.setattr(sr, "_HAS_PROC_GROUPS", True)
+    monkeypatch.setattr(sr.os, "getpgid", lambda pid: 999)  # 与本进程同组，不可 killpg
+    monkeypatch.setattr(
+        sr.os, "killpg",
+        lambda pgid, sig: (_ for _ in ()).throw(AssertionError("must not killpg foreign group")),
+    )
+
+    async def run():
+        rt, proc = await _started_runtime(tmp_path, fake_spawn)
+        await rt.stop()
+        return proc
+
+    proc = asyncio.run(run())
+    assert proc.signals == [signal.SIGTERM]
+
+
+def test_activate_reaps_orphans_before_starting(tmp_path, monkeypatch):
+    """每次切源先清扫旧版本残留（父进程在的一律不动），再拉起新运行时。"""
+    order: list[str] = []
+    monkeypatch.setattr(
+        sr, "reap_orphan_bridges", lambda *a, **k: order.append("reap") or []
+    )
+
+    class StubRuntime:
+        def __init__(self, *a, **k):
+            pass
+
+        async def start(self):
+            order.append("start")
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr(sr, "UserSource", StubRuntime)
+    mgr = sr.SourceManager(state_dir=str(tmp_path))
+    asyncio.run(mgr.activate("http://example.com/src.js", script=STUB_SCRIPT))
+    assert order == ["reap", "start"]

@@ -6,6 +6,54 @@
 
 ## [Unreleased]
 
+## [2.7.14] - 2026-12-02
+
+### 修复：切换音源/试运行会漏下一个常驻的 bridge 进程（改了脚本「不生效」的真凶）
+
+**现象**：连续切换几次音源、或在 WebUI 里点过几次「试运行」之后，容器里 `ps` 能看到
+**多个同名的 `node .../bridge.js`**，其中一个还指着早已被删掉的 `lx-source-*.js`。
+更迷惑的是「改了脚本却不生效」——新脚本明明装上了，播放仍按旧逻辑走。
+
+**根因**：容器里的 `/usr/local/bin/node` 不是 node 本体，而是 `nodejs_wheel` 的 **Python 垫片**：
+
+```python
+#!/usr/local/bin/python3.13
+from nodejs_wheel.executable import _node_entry_point
+...
+```
+
+垫片内部用 `subprocess.run([真 node, bridge.js, ...])` 再起一层子进程，**且不转发信号**。
+于是 `UserSource.stop()` 里的 `proc.terminate()` 只打死了垫片，真正跑脚本的那个 node：
+它的 stdin 管道的写端还握在本服务手里（永远等不到 EOF），于是被托孤到 PID 1 一直常驻——
+脚本已读进内存，继续按**旧代码**对外服务。每次切源漏一个，`ps` 里就叠一层。
+
+这也解释了为什么 2.7.x 早就有的「启动时清孤儿」没能兜住：`reap_orphan_bridges()` 只在
+`SourceManager.load()` 跑一次，而这些孤儿是**运行期**产生的，服务不重启就一直躺着。
+
+**修复**（`lxmusic-service/source_runtime.py`）：
+
+- **子进程自成进程组**：`create_subprocess_exec(..., start_new_session=(os.name == "posix"))`，
+  `stop()` 改为按**进程组**发信号（SIGTERM → 3s → SIGKILL → 再等 3s），垫片与真 node 一起收掉。
+- **先关 stdin 再发信号**：`bridge.js` 的 `rl.on('close')` 会在 EOF 时自杀，这是优雅退出路径，
+  也是非 POSIX 平台（没有进程组）和信号投递失败时的兜底。
+- **切源前再扫一次孤儿**：`activate()` 里先跑 `reap_orphan_bridges()`，把**旧版本**留下的残留
+  一并清掉（只清父进程已死的；当前运行时父进程还在，不会被误杀）。
+- **不误伤自己**：只有在「拿到的 pgid 等于子进程 pid」时才 `killpg`，否则退回单进程信号——
+  旧版本进程的 pgid 与本服务相同，按组发信号会把自己打掉。
+
+**验证**（同一镜像、同一 stub 脚本，起一个源再 `stop()`）：
+
+| 版本 | `stop()` 之后 `/proc` 里的 bridge | 判定 |
+| --- | --- | --- |
+| 2.7.13 | 残留 1 个真 node（ppid=1） | LEAK |
+| 2.7.14 | 0 个 | CLEAN |
+
+单测新增 4 项（关 stdin、按组发信号、无自属进程组时回退、切源前清扫），
+`lxmusic-service` 全量 49 项通过。
+
+**升级提示**：装上 2.7.14 后，旧版本攒下的残留会在**服务启动时**或**下次切源时**自动清掉，
+无需手工 `kill`；想立刻见效就重启一次容器/服务。
+
 ## [2.7.13] - 2026-12-01
 
 ### 修复：「完整包」在升级安装时根本没有替换镜像（网友装完整包仍「歌单加载失败：HTTP 500」）

@@ -31,6 +31,11 @@ MAX_REDIRECTS = 3
 # 30s 对齐桌面版"不设硬超时"的宽裕度，又不至于让激活请求无限挂起
 INIT_TIMEOUT_S = 30.0
 MUSIC_PLATFORMS = ("kw", "kg", "tx", "wy", "mg")
+# POSIX 才有进程组（容器里收 bridge 进程树要用）；Windows 走单进程信号 + 关 stdin
+_HAS_PROC_GROUPS = hasattr(os, "getpgid") and hasattr(os, "killpg")
+# bridge 运行在容器内的 nodejs_wheel 垫片之下：垫片 fork 真 node 且不转发信号，
+# 因此必须按进程组结束，否则真 node 会带着旧脚本内存被托孤成孤儿（issue #61）
+_BRIDGE_TERM_GRACE_S = 3.0
 
 _META_LIMITS = {"name": 24, "description": 36, "author": 56, "homepage": 1024, "version": 36}
 _HEADER_BLOCK_RE = re.compile(r"^/\*[\S\s]+?\*/")
@@ -64,6 +69,12 @@ def reap_orphan_bridges(
     服务被 SIGKILL/断电等异常终止时，Node 子进程被内核重挂到 PID 1 继续常驻；
     重启后 SourceManager 只管自己拉起的新进程，孤儿便在 ps 里叠加（#29 实测
     三个同名进程、etime 各为 26h/12m/4m，即多次异常重启的累计残留）。
+
+    2.7.14 起 ``UserSource.stop()`` 改为按进程组收树，运行期不再产生孤儿（issue #61
+    的根因是 nodejs_wheel 垫片不转发信号）；本函数保留为**旧版本残留与异常路径的兜底**，
+    在 ``load()`` 与每次 ``activate()`` 各跑一次。垫片与真 node 的 cmdline 都带
+    bridge.js 绝对路径，两者都会被扫到，故按 pid 逐个清理（不用 killpg：旧版本进程
+    的 pgid 与本服务相同，按组发信号会把自己一起打掉）。
 
     只清理同时满足以下条件的进程，其余一律不动：
       1. cmdline 恰好引用本服务 bridge.js 的绝对路径（不同部署路径互不影响）；
@@ -334,6 +345,10 @@ class UserSource:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                # POSIX 下让 bridge 自成进程组：容器里的 node 是 nodejs_wheel 的
+                # Python 垫片，会再 fork 一层真 node（见 _terminate_bridge），
+                # 只有独立进程组才能一次收掉整棵树。Windows 无此参数语义，跳过。
+                start_new_session=(os.name == "posix"),
             )
         except FileNotFoundError as exc:
             raise SourceError("init", f"未找到 Node.js 运行时（{self.node_bin}）") from exc
@@ -392,23 +407,18 @@ class UserSource:
     async def stop(self) -> None:
         self._started = False
         self._inited_event.set()
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            # 先关 stdin：bridge.js 的 readline 收到 EOF 会自杀（rl.on('close')），
+            # 这是连垫片都能带走的优雅路径，也是非 POSIX 平台上唯一的兜底。
+            await self._close_bridge_stdin(proc)
+            await self._terminate_bridge(proc)
         for task in (self._reader_task, self._stderr_task):
             if task is not None:
                 task.cancel()
         self._reader_task = None
         self._stderr_task = None
-        proc = self._proc
-        if proc is not None:
-            try:
-                if proc.returncode is None:
-                    proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), 3.0)
-                    except asyncio.TimeoutError:
-                        proc.kill()
-            except ProcessLookupError:
-                pass
-        self._proc = None
         self._fail_pending("source stopped")
         if self._script_path is not None and self._script_path.exists():
             try:
@@ -416,6 +426,76 @@ class UserSource:
             except OSError:
                 pass
             self._script_path = None
+
+    @staticmethod
+    async def _close_bridge_stdin(proc: "asyncio.subprocess.Process") -> None:
+        stream = proc.stdin
+        if stream is None:
+            return
+        try:
+            stream.close()
+        except (OSError, RuntimeError):
+            pass
+
+    async def _terminate_bridge(self, proc: "asyncio.subprocess.Process") -> None:
+        """结束 bridge 的整棵进程树。
+
+        只对 ``proc.pid`` 发信号是不够的：容器里的 ``/usr/local/bin/node`` 是
+        nodejs_wheel 的 Python 垫片，它用 ``subprocess.run([真 node, bridge.js, ...])``
+        再起一层，且不转发信号。SIGTERM 打死垫片后，真 node 一直被托孤到 PID 1：
+        脚本已读进内存，stdin 还被本进程握着（永远等不到 EOF），于是继续按旧代码服务，
+        ps 里则表现为同名 bridge 不断叠加、改了脚本却不生效（issue #61）。
+
+        子进程已用 ``start_new_session`` 启动，pgid == 子进程 pid，这里按组发信号，
+        垫片与真 node 一起结束；拿不到自属进程组时退回单进程信号（绝不 killpg 本进程组）。
+        """
+        if proc.returncode is not None:
+            return
+        leader = proc.pid
+        candidate = None
+        if _HAS_PROC_GROUPS:
+            try:
+                candidate = os.getpgid(leader)
+            except OSError:
+                candidate = None
+        pgid = candidate if candidate == leader else None
+
+        def _signal(sig: int) -> bool:
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, sig)
+                    return True
+                except ProcessLookupError:
+                    return False
+                except OSError:
+                    pass
+            try:
+                proc.send_signal(sig)
+                return True
+            except (ProcessLookupError, OSError):
+                return False
+
+        try:
+            if not _signal(signal.SIGTERM):
+                # 已经自己退了（多半是 stdin EOF 生效），只需回收僵尸
+                try:
+                    await asyncio.wait_for(proc.wait(), 1.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    pass
+                return
+            try:
+                await asyncio.wait_for(proc.wait(), _BRIDGE_TERM_GRACE_S)
+                return
+            except asyncio.TimeoutError:
+                logger.warning("lx bridge pid=%s ignored SIGTERM, killing process group", leader)
+            _signal(signal.SIGKILL)
+            try:
+                await asyncio.wait_for(proc.wait(), _BRIDGE_TERM_GRACE_S)
+            except asyncio.TimeoutError:
+                logger.warning("lx bridge pid=%s still alive after SIGKILL", leader)
+        except asyncio.CancelledError:
+            _signal(signal.SIGKILL)
+            raise
 
     # ------------------------------------------------------------------ 协议读写
 
@@ -607,6 +687,12 @@ class SourceManager:
     async def activate(self, url: str, *, script: "str | None" = None) -> UserSource:
         """校验并切换到给定 URL 的源（成功后旧运行时立即停用）。"""
         async with self._lock:
+            # 旧版本（2.7.13 及以前）切换时只杀到垫片，真 node 会被托孤；
+            # 切源前顺手清一遍，父进程仍在的进程一律不动，不会误杀当前运行时。
+            try:
+                reap_orphan_bridges()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("orphan bridge reaper failed (ignored): %s", type(exc).__name__)
             script = script if script is not None else await download_script(url)
             meta = parse_script_meta(script)
             runtime = UserSource(script, meta, script_dir=str(self.state_dir))
