@@ -15,6 +15,9 @@ jobs:
       GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 热更新包要跟 HOTFIX_FLOOR 那个 tag 做 diff，浅克隆（默认 depth=1）里没有 tag
+          fetch-depth: 0
 
       - name: Verify tag matches VERSION
         run: |
@@ -56,6 +59,19 @@ jobs:
           sha256sum "$online_fpk" > "${online_fpk}.sha256"
           ls -la "$online_fpk" "${online_fpk}.sha256"
 
+      - name: Build hotfix package
+        # 热更新包不再靠手工脚本：按「HOTFIX_FLOOR 那个 tag → HEAD」的白名单改动自动生成。
+        # 一个可热更文件都没有时不产物也不报错（前端会如实显示「该版本未提供热更新包」）。
+        # 路径白名单直接复用宿主网关的常量，避免「打得进包」与「网关肯收」两套判据。
+        run: |
+          set -euo pipefail
+          python3 tools/build_hotfix.py --out dist
+          if ls dist/fnmusic-ext-*-hotfix.tar.gz >/dev/null 2>&1; then
+            ls -la dist/fnmusic-ext-*-hotfix.*
+          else
+            echo "本次没有可热更新的文件"
+          fi
+
       - name: Extract changelog for this version
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -79,6 +95,14 @@ jobs:
             echo
             echo "> ⚠️ CI 自动附加的是**在线版** \`fnmusic-ext-${version}-online.fpk\`（约 5MB，安装时需联网拉取基础镜像）。"
             echo "> **离线版** \`fnmusic-ext-${version}.fpk\`（约 412MB，内置镜像、免联网安装）由维护者手动上传；若暂缺，请稍后刷新本页面。"
+            if [ -f "dist/fnmusic-ext-${version}-hotfix.tar.gz" ]; then
+              echo
+              echo "### 热更新包（在线更新用）"
+              echo
+              echo "> 本版附 \`fnmusic-ext-${version}-hotfix.tar.gz\`，在「版本与升级 → 热更新 → 在线更新」"
+              echo "> 选中 v${version} 点「更新」即可：自动拉包、校验 sha256、备份到 \`.hotfix-backup/${version}/\`、"
+              echo "> 写入后重启对应服务，不用重装 fpk。要回退用同页「回滚上一版」。"
+            fi
           } > /tmp/release-notes-final.md
 
       - name: Create or update GitHub Release
@@ -89,13 +113,22 @@ jobs:
           ver="${GITHUB_REF_NAME#v}"
           online_fpk="dist/fnmusic-ext-${ver}-online.fpk"
           title="fnmusic-ext ${ver}"
+          # 资产清单：在线版 fpk 必备；热更新包（tar.gz / json / 各自 sha256）有则带上。
+          assets=("${online_fpk}" "${online_fpk}.sha256")
+          for name in hotfix.tar.gz hotfix.tar.gz.sha256 hotfix.json hotfix.json.sha256; do
+            f="dist/fnmusic-ext-${ver}-${name}"
+            if [ -f "${f}" ]; then
+              assets+=("${f}")
+            fi
+          done
+          printf '待发布资产：%s\n' "${assets[*]}"
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             # 同 tag 重跑 == 同一版本内重发。已发布的资产是用户**已经拿走**的文件，
             # 原地顶掉会让「文件名下的内容」与用户手里的记录对不上，且无法回滚
             # （旧版是唯一的退路）。所以这里只补传缺失的资产：已有的一律跳过，
             # 绝不覆盖；发行说明也已发布，同样不改。
             existing="$(gh release view "${GITHUB_REF_NAME}" --json assets --jq '.assets[].name')"
-            for f in "${online_fpk}" "${online_fpk}.sha256"; do
+            for f in "${assets[@]}"; do
               name="$(basename "${f}")"
               if printf '%s\n' "${existing}" | grep -qxF "${name}"; then
                 echo "[github] ${name} 已存在，按纪律不覆盖，跳过"
@@ -109,7 +142,7 @@ jobs:
             gh release create "${GITHUB_REF_NAME}" \
               --title "$title" \
               --notes-file /tmp/release-notes-final.md \
-              "$online_fpk" "${online_fpk}.sha256"
+              "${assets[@]}"
           fi
 
       # Gitee 镜像只同步分支/标签/提交，发行版需经 API 发布；发布的是同一份
@@ -124,6 +157,14 @@ jobs:
           ver="${tag#v}"
           online_fpk="dist/fnmusic-ext-${ver}-online.fpk"
           api="https://gitee.com/api/v5/repos/${GITEE_REPO}"
+          # 与 GitHub 同源同字节：热更新包有就一起传，Gitee 用户也能在线更新
+          gitee_files=("${online_fpk}" "${online_fpk}.sha256")
+          for name in hotfix.tar.gz hotfix.tar.gz.sha256 hotfix.json hotfix.json.sha256; do
+            f="dist/fnmusic-ext-${ver}-${name}"
+            if [ -f "${f}" ]; then
+              gitee_files+=("${f}")
+            fi
+          done
 
           # 镜像同步有延迟，轮询等 tag 出现在 Gitee（公开仓库 ls-remote 无需认证）
           synced=0
@@ -176,8 +217,8 @@ jobs:
             release_created=1
           fi
 
-          # 上传「在线版」fpk + sha256，收集下载链接（实测返回单对象browser_download_url，
-          # 保留数组/对象兼容解析以防变动）
+          # 上传「在线版」fpk + sha256（有热更新包时一并上传），收集下载链接（实测返回
+          # 单对象browser_download_url，保留数组/对象兼容解析以防变动）
           #
           # 【为什么要先查重名】同 tag 重跑时，若不管不顾地再传一遍，要么平台报错，
           # 要么产生同名重复附件让用户下到不确定哪一份。而重传本身毫无意义：
@@ -200,7 +241,7 @@ jobs:
             : > /tmp/gitee-existing.txt          # 新建发行版：附件列表为空
           fi
           attach_links=""
-          for f in "${online_fpk}" "${online_fpk}.sha256"; do
+          for f in "${gitee_files[@]}"; do
             name="$(basename "${f}")"
             if grep -qxF "${name}" /tmp/gitee-existing.txt; then
               echo "[gitee] ${name} 已存在，按纪律不覆盖，跳过"

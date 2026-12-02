@@ -1500,7 +1500,12 @@ function renderHotfixVersions(v) {
   if (!list.length) {
     sel.disabled = true;
     if (btn) btn.disabled = true;
-    sel.innerHTML = `<option value="">已是最新，暂无可在线更新的版本</option>`;
+    // 有新版却没有可热更的包 = 该版本的改动落在热更新覆盖不到的地方（镜像脚本、
+    // 依赖、打包结构），只能装 fpk。这里必须说清楚是哪一种情况：
+    // 之前一律写「已是最新」，明明有新版的用户会以为检测坏了。
+    sel.innerHTML = v.has_update
+      ? `<option value="">v${esc(v.latest || "?")} 未提供热更新包，请用上方安装包升级</option>`
+      : `<option value="">已是最新，暂无可在线更新的版本</option>`;
     return;
   }
   sel.disabled = false;

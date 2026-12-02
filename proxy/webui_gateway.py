@@ -858,6 +858,21 @@ def _run_hotfix(client: socket.socket, req: dict) -> bool:
                 "error": f"目标版本 v{ver} 必须大于当前 v{base}"}))
             return
 
+        # from_min：包自己声明的最低可应用版本。热更新只覆盖白名单里的代码文件，
+        # 覆盖不了镜像脚本 / Dockerfile / 依赖。若中间某版改了这些，从更低的版本
+        # 直接跳到最新，会得到一个「代码是新的、镜像还是老的」混合体——比不更新更糟。
+        # 所以低于 from_min 一律拒绝，并把人导向 fpk 安装。
+        # 老包（2.7.13 及以前手工产的）没有这个字段，按「不限制」处理，保持兼容。
+        from_min = str(req.get("from_min") or "").strip().lstrip("vV")
+        if from_min and re.search(r"\d", from_min) and base \
+                and _ver_tuple(base) < _ver_tuple(from_min):
+            client.sendall(_json_response(409, {
+                "ok": False, "current": base, "from_min": from_min,
+                "error": (f"该热更新包要求 v{from_min} 及以上（当前 v{base}）："
+                          f"v{from_min} 之前有热更新覆盖不到的改动，"
+                          f"请先安装 v{from_min} 的 fpk，或直接装最新完整包")}))
+            return
+
         # 全量预检
         plan: list[tuple[str, Path, bytes]] = []
         seen: set[str] = set()
@@ -1312,6 +1327,7 @@ def _fetch_hotfix_package(target: str) -> dict:
 
     files: "dict[str, bytes]" = {}
     restart: list = []
+    from_min = ""
     try:
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
             manifest = None
@@ -1328,11 +1344,12 @@ def _fetch_hotfix_package(target: str) -> dict:
                         files[rel] = data
             if manifest:
                 restart = manifest.get("restart") or []
+                from_min = str(manifest.get("from_min") or "")
     except tarfile.TarError as exc:
         raise _HotfixFetchError(f"解包失败：{exc}")
     if not files:
         raise _HotfixFetchError("包内没有 payload 文件")
-    return {"files": files, "restart": restart}
+    return {"files": files, "restart": restart, "from_min": from_min}
 
 
 def handle_host_auto_update(client: socket.socket, headers: dict[str, str],
@@ -1374,7 +1391,9 @@ def handle_host_auto_update(client: socket.socket, headers: dict[str, str],
                   "sha256": _sha256_of(raw),
                   "content_b64": base64.b64encode(raw).decode("ascii")}
                  for rel, raw in pkg["files"].items()]
-        req2 = {"version": target, "files": files, "restart": pkg.get("restart") or []}
+        req2 = {"version": target, "files": files,
+                "restart": pkg.get("restart") or [],
+                "from_min": pkg.get("from_min") or ""}
         handed_off = _run_hotfix(client, req2)
     except OSError:
         pass
