@@ -48,8 +48,8 @@ from nodejs_wheel.executable import _node_entry_point
 | 2.7.13 | 残留 1 个真 node（ppid=1） | LEAK |
 | 2.7.14 | 0 个 | CLEAN |
 
-单测新增 4 项（关 stdin、按组发信号、无自属进程组时回退、切源前清扫），
-`lxmusic-service` 全量 49 项通过。
+单测新增 4 项（关 stdin、按组发信号、无自属进程组时回退、切源前清扫）：
+`test_source_runtime.py` 49 项、`lxmusic-service` 全量 152 项、打包测试全部通过。
 
 **升级提示**：装上 2.7.14 后，旧版本攒下的残留会在**服务启动时**或**下次切源时**自动清掉，
 无需手工 `kill`；想立刻见效就重启一次容器/服务。
