@@ -6,6 +6,38 @@
 
 ## [Unreleased]
 
+## [2.7.16] - 2026-12-02
+
+### 修复：榜单元数据缓存从未生效（`name 'json' is not defined`）
+
+**现象**：每次进「热门推荐 / 榜单」首屏都要等 2~3 秒，封面偶发不显示；容器日志里反复出现
+
+```
+chart meta cache write failed: name 'json' is not defined
+```
+
+**根因**：`lxmusic-service/app.py` 在模块级用了 `json.load()` / `json.dump()`，但**顶层没有
+`import json`**——`json` 这个名字只在一个小函数 `_lenient_json()` 内部以 `import json as _json`
+的形式出现过，是函数局部绑定，作用域不外溢。随 2.7.13 的榜单元数据缓存一起引入，**三个版本
+都没被发现**：读取包在 `except Exception: pass`、写入包在 `except Exception: logger.warning`，
+失败形态是「什么都没发生」，功能测试自然全绿。
+
+**修复**：补上顶层 `import json`；缓存落盘/读回恢复。
+
+**回归测试**（`lxmusic-service/test_chart_meta_cache.py`，4 项）：
+
+- 写盘真的产文件（修复前此断言失败——NameError 被吞，文件永远不存在）
+- 写盘 → 模拟进程重启清空内存 → 读回，字段类型归一（`total` 字符串转 int）
+- 缓存文件损坏时不抛异常、不污染内存缓存
+- 静态检查：模块级 `json` 必须来自顶层 `import`。这类「Exception 兜住 NameError」的
+  bug 行为测试抓不住，用 `symtable` 直接查绑定，比等日志发现更早。
+
+移除修复后跑同一组测试：3 项失败（第 3 项与本次无关，本就应通过），加回即全绿。
+
+**与「热门推荐播不了」的关系**：无关。该 bug 只让榜单曲目数/封面每次重新向上游拉取，
+不影响取流。移动网下 19 首的取流链路服务端实测 19/19 返回 206 + `audio/mpeg`，
+问题在客户端侧（App 缓存、手机→NAS 链路或播放器），需对照实验定位。
+
 ## [2.7.15] - 2026-12-02
 
 ### 修复：「在线更新」按钮长期灰着、文案还说「已是最新」
