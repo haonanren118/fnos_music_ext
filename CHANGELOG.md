@@ -6,6 +6,43 @@
 
 ## [Unreleased]
 
+## [2.7.17] - 2026-12-05
+
+### 修复：热更新 / 安装包 / 读宿主文件全部 404（`Not Found`）
+
+**现象**：版本与升级页点「更新」，红框报 `✗ 更新异常：Not Found`；手动热更新、回滚、
+「从 NAS 选脚本」同样失败。nginx 访问日志对应记录为
+`POST /app/fnmusic-ext/api/host-auto-update 404 22`——22 字节正是 FastAPI 的
+`{"detail":"Not Found"}`。
+
+**根因**：这 6 个 `/api/host-*` 端点由宿主侧 `proxy/webui_gateway.py` 处理（容器里没有
+root，改宿主文件、装 fpk、热更只有宿主能做）。但 fnOS 桌面并不把
+`/app/fnmusic-ext/*` 交给网关那个 socket，而是**直接反代到本服务**
+（容器 8004 ← 宿主 `127.0.0.1:8774`）。前端 fetch 相对路径，`DesktopPrefixMiddleware`
+剥掉前缀后就落在 FastAPI 上，而 `webui-service/app.py` 从来没有这些路由（`git log -S`
+确认历史中一次都没有过）——所以这些按钮**自始至终没有工作过**，只是 2.7.15/2.7.16
+把下拉框修好之后才被真正点下去。
+
+**修复**：`webui-service/app.py` 增加宿主特权端点转发，白名单 6 条：
+
+| 前端路径 | 用途 |
+|---|---|
+| `/api/host-file` | 读宿主「我的文件」里的音源脚本 |
+| `/api/host-hotfix` | 手动应用热更新包 |
+| `/api/host-hotfix-rollback` | 回滚热更新 |
+| `/api/host-auto-update` | 在线一键更新 |
+| `/api/host-upgrade` | 安装 fpk |
+| `/api/host-publish` | 把 fpk 交给应用中心 |
+
+转发经网关在仓库目录下额外 bind 的 `/repo/.upgrade-gw.sock`（容器可见），由本服务注入
+`X-Trim-Isadmin: true`（浏览器链路上没有 trim 的注入，网关会以 403 拒绝），响应状态码与
+字节原样回传（支持 `Content-Length` 与 `chunked`）。socket 全不可用时返回 503 与中文
+错误，而不是让前端继续看到 `Not Found`。
+
+**回归测试**（`webui-service/test_host_gw_proxy.py`，7 项）：路径/方法/body 原样转发、
+注入管理员头、桌面前缀剥离后仍命中、409 等错误状态与 body 保真、chunked 解块、socket
+缺失返回 503、非白名单路径拒绝，另有一条护栏直接 import 网关常量校验 6 条路径逐字命中。
+
 ## [2.7.16] - 2026-12-02
 
 ### 修复：榜单元数据缓存从未生效（`name 'json' is not defined`）

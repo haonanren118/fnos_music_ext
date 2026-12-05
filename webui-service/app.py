@@ -1614,6 +1614,154 @@ async def netease_qr(unikey: str = Query(...)):
     return Response(content=buf.getvalue(), media_type="image/svg+xml")
 
 
+# ------------------------------------------------------- 宿主特权端点转发 --
+# 这 6 个端点由宿主侧 proxy/webui_gateway.py 处理（容器里没有 root，也没有
+# appcenter-cli，改宿主文件、装 fpk、热更新都只有宿主能做）。网关除了接管应用
+# socket，还会在自己的仓库目录下额外 bind 一个 .upgrade-gw.sock，容器可见。
+#
+# 为什么必须在这里转发：fnOS 桌面并不是连网关那个 socket，而是把
+# /app/fnmusic-ext/* 直接反代到本服务（容器 8004 ← 宿主 127.0.0.1:8774）。
+# 前端 fetch 的是相对路径 /app/fnmusic-ext/api/host-*，剥掉前缀后就落到本服务，
+# 于是拿到 FastAPI 的 {"detail":"Not Found"}（22 字节）—— 实测 2.7.16 线上
+# 「在线更新」按钮报的就是这个"Not Found"。转发一次，让请求回到网关。
+#
+# 审计：只转发白名单内的 6 个路径，其余一律 404；管理员头由本服务注入
+# （浏览器那条链路上没有 trim 的 X-Trim-Isadmin，网关会以 403 拒绝）。
+_HOST_GW_TARGETS = (
+    "host-file",              # 读宿主「我的文件」里的脚本
+    "host-hotfix",            # 手动应用热更新包
+    "host-hotfix-rollback",   # 回滚热更新
+    "host-auto-update",       # 在线一键更新（网关自己拉包）
+    "host-upgrade",           # 安装 fpk
+    "host-publish",           # 把 fpk 交给应用中心
+)
+_HOST_GW_TIMEOUT = float(os.environ.get("WEBUI_HOST_GW_TIMEOUT", "180"))
+_HOST_GW_PREFIX = "/app/fnmusic-ext/api/"
+_HOST_GW_SOCK_FALLBACK = ("/run/fnmusic-ext/fnmusic-ext.sock",)
+
+
+def _host_gw_sockets() -> list[Path]:
+    """容器内可见的宿主网关 socket，按优先级排列。"""
+    return [Path(CONF["repo_dir"]) / ".upgrade-gw.sock",
+            *(Path(p) for p in _HOST_GW_SOCK_FALLBACK)]
+
+
+def _dechunk(data: bytes) -> bytes:
+    out: list[bytes] = []
+    pos = 0
+    while True:
+        end = data.find(b"\r\n", pos)
+        if end < 0:
+            break
+        try:
+            size = int(data[pos:end].split(b";")[0].strip() or b"0", 16)
+        except ValueError:
+            break
+        if size == 0:
+            break
+        start = end + 2
+        out.append(data[start:start + size])
+        pos = start + size + 2
+    return b"".join(out)
+
+
+def _split_gw_head(head_raw: bytes) -> tuple[int, str, int | None, bool]:
+    """解析网关响应头 → (状态码, content-type, content-length, 是否 chunked)。"""
+    lines = head_raw.split(b"\r\n")
+    parts = lines[0].decode("latin-1", "replace").split() if lines else []
+    status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 502
+    ctype = "application/json"
+    length: int | None = None
+    chunked = False
+    for line in lines[1:]:
+        if not line:
+            continue
+        name, _, value = line.decode("latin-1", "replace").partition(":")
+        low = name.strip().lower()
+        if low == "content-type":
+            ctype = value.strip() or ctype
+        elif low == "content-length":
+            try:
+                length = int(value.strip())
+            except ValueError:
+                length = None
+        elif low == "transfer-encoding" and "chunked" in value.lower():
+            chunked = True
+    return status, ctype, length, chunked
+
+
+async def _host_gw_request(path: str, body: bytes, ctype: str) -> tuple[int, bytes, str]:
+    """把一次 POST 原样发给宿主网关，返回 (状态码, 响应体, content-type)。
+
+    网关对每个请求都是 Connection: close，读完即 EOF；这里仍按 Content-Length
+    精确读，避免上游万一不关连接时把客户端吊到超时。
+    """
+    last = "宿主网关 socket 均不可用"
+    for sock in _host_gw_sockets():
+        if not sock.exists():
+            continue
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(str(sock)), timeout=5)
+            head = (
+                f"POST {path} HTTP/1.1\r\n"
+                "Host: localhost\r\n"
+                f"Content-Type: {ctype}\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "X-Trim-Isadmin: true\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            writer.write(head + body)
+            await asyncio.wait_for(writer.drain(), timeout=10)
+
+            head_raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"),
+                                              timeout=_HOST_GW_TIMEOUT)
+            status, resp_ctype, length, chunked = _split_gw_head(head_raw)
+            if chunked:
+                payload = _dechunk(await asyncio.wait_for(reader.read(),
+                                                          timeout=_HOST_GW_TIMEOUT))
+            elif length is not None:
+                payload = await asyncio.wait_for(reader.readexactly(length),
+                                                 timeout=_HOST_GW_TIMEOUT)
+            else:
+                payload = await asyncio.wait_for(reader.read(), timeout=_HOST_GW_TIMEOUT)
+            return status, payload, resp_ctype
+        except asyncio.TimeoutError:
+            last = f"宿主网关 {_HOST_GW_TIMEOUT:.0f}s 内无响应"
+        except (OSError, asyncio.IncompleteReadError) as exc:
+            last = f"与宿主网关通信失败：{exc}"
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:  # noqa: BLE001
+                    pass
+    raise HTTPException(status_code=503, detail=last)
+
+
+def _make_host_gw_handler(name: str):
+    async def _handler(request: Request):
+        body = await request.body()
+        ctype = request.headers.get("content-type") or "application/json"
+        try:
+            status, payload, resp_ctype = await _host_gw_request(
+                f"{_HOST_GW_PREFIX}{name}", body, ctype)
+        except HTTPException as exc:
+            return JSONResponse({"ok": False, "error": exc.detail},
+                                status_code=exc.status_code)
+        return Response(content=payload, status_code=status,
+                        headers={"Content-Type": resp_ctype})
+
+    _handler.__name__ = "host_gw_" + name.replace("-", "_")
+    return _handler
+
+
+for _gw_name in _HOST_GW_TARGETS:
+    app.post(f"/api/{_gw_name}")(_make_host_gw_handler(_gw_name))
+
+
 # ------------------------------------------------------------------ 静态前端 --
 
 class NoCacheStatic(StaticFiles):
