@@ -1,16 +1,19 @@
 """离线安装的 ARM 可行性测试（proxy/wheels 是离线模式唯一的依赖来源）。
 
 背景：离线包安装时 ensure_proxy_deps.sh 先走 `pip install --no-index --find-links
-proxy/wheels`。wheels 里若只有 x86_64 的二进制轮子，pip 会跳过不兼容轮子并报
+proxy/wheels`。wheels 里若缺少当前平台的二进制轮子，pip 会跳过不兼容轮子并报
 "No matching distribution found for pydantic-core==2.46.5"，整个离线安装失败，
-随后回退在线源——断网机器就卡死在这里。网友在 RK3399（aarch64 / Debian 12 /
-python 3.11）上遇到的正是这个故障。
+随后回退在线源——网友的机器完全不能访问外网，就卡死在这里。实测现场：RK3399
+（aarch64 / Debian 12 / python 3.11）。
 
-守住三件事：
+守住的四件事：
 1. 每个二进制依赖都必须同时提供 x86_64 与 aarch64 轮子；
-2. 轮子的版本必须与 pydantic 锁定的 pydantic-core 精确版本一致（否则解析不上）；
-3. 用 pip 的跨平台解析（--platform/--python-version/--only-binary）真实模拟
-   aarch64 与 x86_64 上从这套 wheels 离线解析 requirements.txt 能成功。
+2. 轮子版本必须与 pydantic 锁定的 pydantic-core 精确版本一致（否则解析不上）；
+3. pydantic_core 必须覆盖宿主机常见 python ABI（cp311 / cp312 / cp313）——网友
+   机器型号与系统版本不可预期，只给 cp311 时 python 3.12/3.13 的机器断网必然装不上；
+4. 用 pip 的跨平台解析（--platform/--python-version/--only-binary）真实模拟
+   3 个 python 版本 × 2 个架构 从这套 wheels 离线解析 requirements.txt 能成功；
+5. 断网时必须快速失败（先探测在线源，不通就直接报错），不能空转 8 分钟。
 
 另外验证 health_tries 的等待窗口换算（FNMUSIC_HEALTH_TIMEOUT 覆盖语义）。
 """
@@ -33,7 +36,7 @@ INSTALL_COMMON = REPO_ROOT / "proxy" / "install_common.sh"
 ENSURE_DEPS = REPO_ROOT / "ensure_proxy_deps.sh"
 BASH = shutil.which("bash")
 
-TARGET_PY = "3.11"  # fnOS / Debian 12 宿主机 python
+TARGET_PYS = ("3.11", "3.12", "3.13")  # Debian 12 / 未来 fnOS / 新版发行版
 WHEEL_PLATFORMS = {
     "x86_64": "manylinux2014_x86_64",
     "aarch64": "manylinux2014_aarch64",
@@ -76,44 +79,52 @@ def _pydantic_core_pin():
     return None
 
 
-def test_pydantic_core_wheels_match_pydantic_pin():
+@pytest.mark.parametrize("pyver", TARGET_PYS)
+@pytest.mark.parametrize("arch", sorted(WHEEL_PLATFORMS))
+def test_pydantic_core_wheels_match_pydantic_pin(pyver, arch):
+    """版本必须等于 pydantic 的锁定值，且每个 python ABI × 架构都要有。"""
     pin = _pydantic_core_pin()
     assert pin, "无法从 pydantic 的 METADATA 读出 pydantic-core 精确版本"
-    for arch in WHEEL_PLATFORMS:
-        got = [f.name for f in WHEELS.glob(f"pydantic_core-{pin}-*.whl") if arch in f.name]
-        assert got, f"缺 pydantic_core {pin} 的 {arch} 轮子（pydantic 锁定 {pin}，低/高版本都解析不上）"
+    cp = "cp" + pyver.replace(".", "")
+    got = [f.name for f in WHEELS.glob(f"pydantic_core-{pin}-{cp}-{cp}-*{arch}*.whl")]
+    assert got, (
+        f"缺 pydantic_core {pin} 的 {cp}/{arch} 轮子：该组合的机器断网必然装不上"
+        f"（pydantic 锁定 {pin}，其他版本解析不上）"
+    )
 
 
-def _pip_can_resolve(platform_tag, target_dir):
+def _pip_can_resolve(platform_tag, pyver, target_dir):
     """跨平台离线解析：不下载、不安装，只让 pip 从 wheels 解出一份可装清单。"""
+    cp = "cp" + pyver.replace(".", "")
     cmd = [
         sys.executable, "-m", "pip", "install", "--dry-run",
         "--no-index", "--find-links", str(WHEELS),
         "--only-binary=:all:",
         "--platform", platform_tag,
-        "--python-version", TARGET_PY,
+        "--python-version", pyver,
         "--implementation", "cp",
-        "--abi", f"cp{TARGET_PY.replace('.', '')}",
+        "--abi", cp,
         "--target", str(target_dir),
         "-r", str(REQ),
     ]
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
+@pytest.mark.parametrize("pyver", TARGET_PYS)
 @pytest.mark.parametrize("arch", sorted(WHEEL_PLATFORMS))
-def test_offline_resolution_succeeds_per_architecture(arch, tmp_path):
+def test_offline_resolution_succeeds_per_arch_and_python(arch, pyver, tmp_path):
     probe = subprocess.run(
         [sys.executable, "-m", "pip", "--version"], capture_output=True, text=True)
     m = re.search(r"pip\s+(\d+)\.(\d+)", probe.stdout)
     if not m or (int(m.group(1)), int(m.group(2))) < (22, 2):
         pytest.skip("pip < 22.2 不支持 --dry-run 跨平台解析")
 
-    p = _pip_can_resolve(WHEEL_PLATFORMS[arch], tmp_path)
+    p = _pip_can_resolve(WHEEL_PLATFORMS[arch], pyver, tmp_path)
     assert p.returncode == 0, (
-        f"{arch} 上无法从内置 wheels 离线解析依赖（离线安装会退化为在线 pip）：\n"
-        f"{(p.stdout + p.stderr).strip()[-1500:]}"
+        f"{arch} + python {pyver} 无法从内置 wheels 离线解析依赖"
+        f"（断网机器会装不上）：\n{(p.stdout + p.stderr).strip()[-1500:]}"
     )
-    assert "pydantic_core" in p.stdout, f"{arch} 解析结果里没有 pydantic_core，检查 wheels 内容"
+    assert "pydantic_core" in p.stdout, f"{arch}/{pyver} 解析结果里没有 pydantic_core"
 
 
 def test_ensure_proxy_deps_explains_platform_mismatch():
@@ -123,6 +134,19 @@ def test_ensure_proxy_deps_explains_platform_mismatch():
         "离线安装失败时没有调用 explain_wheels_mismatch，现场只剩一句「安装失败」"
     )
     assert "uname -m" in text, "取证信息里应包含当前架构（uname -m）"
+
+
+def test_ensure_proxy_deps_fails_fast_without_network():
+    """断网机器不能在 4 个源 × 2 次 × 30s 的回退链上白等约 8 分钟。"""
+    text = ENSURE_DEPS.read_text(encoding="utf-8")
+    assert "probe_pip_reachable()" in text, "缺少在线源连通性探测"
+    body = text.split("内置 wheels 安装失败", 1)[1]
+    assert "probe_pip_reachable" in body.split("for idx in ${candidates}")[0], (
+        "回退在线源之前必须先探测网络；否则断网机器空转数分钟后才报错"
+    )
+    assert re.search(r"当前网络不可用.*\n(?:\s*log_err.*\n)*?\s*exit 1", body), (
+        "网络不可达时应直接 exit 1 给出结论"
+    )
 
 
 def test_diagnose_covers_container_state_and_ports():

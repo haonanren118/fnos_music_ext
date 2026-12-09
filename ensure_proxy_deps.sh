@@ -13,9 +13,10 @@ set -euo pipefail
 #      → 清华镜像 → 官方 PyPI（重复候选自动去重；每源带 --retries/--timeout 抗抖动）
 #   3. 「升级 pip」与「安装 requirements」在同一候选源上连续完成，换源即整组重试
 #   4. 全部候选源失败时报出排查指引并以非零退出
-# 注意：proxy/wheels 必须同时提供 x86_64 与 aarch64 的二进制轮子（pydantic_core 为
-#      cp311 ABI），缺任一架构时该平台上 pip --no-index 必然失败并回退在线源，断网
-#      机器就卡在这里——补齐与否由 tests/test_offline_wheels.py 静态守住。
+# 注意：proxy/wheels 必须同时提供 x86_64 与 aarch64 的二进制轮子，并覆盖宿主机常见
+#      python ABI（pydantic_core 需 cp311 / cp312 / cp313）。缺任一项，该平台 pip
+#      --no-index 必然失败；完全断网时会直接给出结论（先探网络，不再空转在线源）。
+#      覆盖是否完整由 packaging/tests/test_offline_wheels.py 静态守住。
 # 用法: bash ensure_proxy_deps.sh   （由 install.sh / extend.sh 调用，也可手动重跑）
 # 可调环境变量: PIP_INDEX / FNMUSIC_VENV_DIR（默认 <脚本所在目录>/.venv-proxy，测试用）
 # ==============================================================================
@@ -30,14 +31,18 @@ log_info() { echo -e "\033[32m[INFO]\033[0m $*"; }
 log_warn() { echo -e "\033[33m[WARN]\033[0m $*"; }
 log_err() { echo -e "\033[31m[ERROR]\033[0m $*" >&2; }
 
+# 虚拟环境解释器版本（取证与判定复用）
+venv_py_version() {
+    "${VENV_DIR}/bin/python" -c 'import sys;print("%d.%d"%sys.version_info[:2])' 2>/dev/null || echo "?"
+}
+
 # 离线 wheels 装不上时的取证：把「当前解释器 / 架构 + pip 到底缺哪个包」写进日志。
 # 背景：内置 wheels 若只有 x86_64 轮子，ARM 上 pip --no-index 会跳过不兼容轮子并报
 # "No matching distribution found"，旧日志只有一句「内置 wheels 安装失败」，现场
 # 无法与「网络故障」区分（网友反馈即卡在这一步）。
 explain_wheels_mismatch() {
-    local pyver line
-    pyver="$("${VENV_DIR}/bin/python" -c 'import sys;print("%d.%d"%sys.version_info[:2])' 2>/dev/null || echo "?")"
-    log_warn "当前平台: $(uname -m 2>/dev/null || echo '?') / python ${pyver}；内置 wheels: ${WHEELS_DIR}"
+    local line
+    log_warn "当前平台: $(uname -m 2>/dev/null || echo '?') / python $(venv_py_version)；内置 wheels: ${WHEELS_DIR}"
     while IFS= read -r line; do
         case "${line}" in
             *"No matching distribution"*|*"Could not find a version"*|*"is not a supported wheel"*)
@@ -45,6 +50,13 @@ explain_wheels_mismatch() {
         esac
     done < <("${PIP_BIN}" install --no-index --find-links "${WHEELS_DIR}" --dry-run \
         -r "${REQ_FILE}" 2>&1 || true)
+}
+
+# 在线源连通性（只回答「网络通不通」，不看状态码语义：403/404 也说明网络可达）。
+probe_pip_reachable() {
+    local code
+    code="$(curl -s -o /dev/null -m 4 -w '%{http_code}' "${PIP_INDEX}" 2>/dev/null || echo 000)"
+    [ -n "${code}" ] && [ "${code}" != "000" ]
 }
 
 if [ ! -x "${VENV_DIR}/bin/python" ]; then
@@ -70,6 +82,15 @@ if [ -d "${WHEELS_DIR}" ] && ls "${WHEELS_DIR}"/*.whl >/dev/null 2>&1; then
     fi
     log_warn "内置 wheels 安装失败，回退到在线 pip 源..."
     explain_wheels_mismatch
+    # 断网必须快速失败：回退链是 4 个源 × 2 次尝试 × 30s 超时（约 8 分钟），断网机器
+    # 上只会表现成"卡住"。先用 4 秒探一次网络，不通就直接给结论。
+    if ! probe_pip_reachable; then
+        log_err "当前网络不可用（探测 ${PIP_INDEX} 超时），内置 wheels 又不含本平台所需轮子："
+        log_err "  架构 $(uname -m 2>/dev/null || echo '?') / python $(venv_py_version)"
+        log_err "解决：1) 恢复网络后重跑；2) 换用含本架构与 python 版本的完整包；"
+        log_err "      3) 手动补齐 proxy/wheels 里对应的 cp3xx-manylinux_*_<arch>.whl 后重跑。"
+        exit 1
+    fi
 fi
 
 candidates="${PIP_INDEX}"

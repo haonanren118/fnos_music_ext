@@ -6,6 +6,29 @@
 
 ## [Unreleased]
 
+## [2.7.19] - 2026-12-09
+
+### 补强：断网机器 + python 版本非 3.11 也要能装（承接 2.7.18）
+
+2.7.18 补上了 ARM（aarch64）的 `pydantic_core` cp311 轮子，但没覆盖「宿主机 python
+不是 3.11」的情况，也没解决「完全断网时回退在线源要空转约 8 分钟」的体验问题。
+网友的机器可能根本不能访问外网，轮子缺一个版本就是装不上。
+
+**改动**：
+1. `proxy/wheels` 的 `pydantic_core 2.46.5` 从 2 个轮子（cp311 × 两架构）扩到 6 个
+   （cp311 / cp312 / cp313 × x86_64 / aarch64），sha256 均与 PyPI 一致。网友机型与
+   系统版本不可预期，只给 cp311 时 python 3.12/3.13 的机器断网必然装不上。
+2. `ensure_proxy_deps.sh` 回退在线源前先做 4 秒网络探测（`probe_pip_reachable`）：
+   完全断网时直接报错并给出「架构 / python 版本 / 要补哪个 wheel」，不再在
+   4 个源 × 2 次 × 30s 的回退链上空转约 8 分钟才失败。
+3. 测试扩到 3 个 python 版本 × 2 架构共 6 种组合（pip 跨平台真实解析），并新增
+   「回退前必须探测网络、不可达必须 exit 1」的静态护栏。
+
+**验证**：`packaging/tests/test_offline_wheels.py` 25 项全绿；移走 cp312/aarch64
+轮子后其中 2 项立即变红。真机（RK3399 / aarch64 / python 3.11）实测
+`pip install --no-index --find-links` 装齐 18 个依赖，pip 选中的是
+`pydantic_core-2.46.5-cp311-cp311-manylinux_2_17_aarch64`。
+
 ## [2.7.18] - 2026-12-09
 
 ### 修复：ARM 机器装不上离线完整包（`无法安装 fnmusic-ext` / `等待 musicdl healthz 超时`）
