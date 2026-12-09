@@ -53,9 +53,11 @@ explain_wheels_mismatch() {
 }
 
 # 在线源连通性（只回答「网络通不通」，不看状态码语义：403/404 也说明网络可达）。
+# 注意 `|| code="000"` 必须写在赋值外层：curl 失败时 -w 自己会输出一行 "000"，
+# 若写成 code="$(curl ... || echo 000)" 会得到 "000\n000"，与 "000" 不等，被误判为可达。
 probe_pip_reachable() {
     local code
-    code="$(curl -s -o /dev/null -m 4 -w '%{http_code}' "${PIP_INDEX}" 2>/dev/null || echo 000)"
+    code="$(curl -s -o /dev/null -m 4 -w '%{http_code}' "${PIP_INDEX}" 2>/dev/null)" || code="000"
     [ -n "${code}" ] && [ "${code}" != "000" ]
 }
 

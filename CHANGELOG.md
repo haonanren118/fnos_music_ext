@@ -6,6 +6,29 @@
 
 ## [Unreleased]
 
+## [2.7.20] - 2026-12-09
+
+### 修复：2.7.19 的断网探测把「不可达」误判为「可达」
+
+2.7.19 的 `probe_pip_reachable` 原本写成
+`code="$(curl ... -w '%{http_code}' ... || echo 000)"`。curl 连接失败时 `-w` 自己就会
+输出 `000`，再叠加 `|| echo 000` 得到 `000000`，与 `000` 不相等 → 被判为「网络可达」，
+断网机器仍然进入 4 个源 × 2 次 × 30s 的回退链空转（真实断网下 DNS 挂起时可数分钟）。
+
+**修复**：`|| code="000"` 移到赋值外层，让失败时 `code` 严格等于 `000`。
+断网 + 轮子缺失的现场现在 **6 秒内 exit 1**，并打印架构 / python 版本 / 三条解决路径
+（RK3399 实测：`架构 aarch64 / python 3.11`）。
+
+**测试**：新增行为用例 —— 把 `PIP_INDEX` 指向必然拒绝连接的 `127.0.0.1:9`，
+`probe_pip_reachable` 必须返回假。修复前该用例红（实测取到 `000000`），修复后绿；
+整套 `packaging/tests/test_offline_wheels.py` 26 项。
+
+**断网可装的直接证据**（RK3399，`unshare -rn` 隔离网络命名空间内实测）：
+先确认 `curl` 到 PyPI 失败，再执行
+`pip install -r requirements.txt --no-index --find-links wheels` ——
+18 个依赖全部装上，pip 选中的是
+`pydantic_core-2.46.5-cp311-cp311-manylinux_2_17_aarch64`，`import` 通过。
+
 ## [2.7.19] - 2026-12-09
 
 ### 补强：断网机器 + python 版本非 3.11 也要能装（承接 2.7.18）

@@ -149,6 +149,23 @@ def test_ensure_proxy_deps_fails_fast_without_network():
     )
 
 
+@pytest.mark.skipif(BASH is None or shutil.which("curl") is None, reason="需要 bash + curl")
+def test_probe_pip_reachable_treats_dead_index_as_down():
+    """curl 失败时 -w 自己会输出 "000"；若叠加 `|| echo 000` 会得到 "000\\n000"，
+    被 `!= "000"` 判为「可达」，断网机器于是继续空转 4 个源的退链（真实踩过的 bug）。"""
+    script = f"""
+set -euo pipefail
+eval "$(sed -n '/^probe_pip_reachable()/,/^}}/p' {shlex.quote(str(ENSURE_DEPS))})"
+PIP_INDEX="http://127.0.0.1:9/simple"
+if probe_pip_reachable; then echo UP; else echo DOWN; fi
+"""
+    p = subprocess.run([BASH, "-c", script], capture_output=True, text=True)
+    assert p.stdout.strip() == "DOWN", (
+        f"探测不可达的 index 却判为可用（断网仍会空转回退链）: "
+        f"out={p.stdout!r} err={p.stderr!r}"
+    )
+
+
 def test_diagnose_covers_container_state_and_ports():
     text = INSTALL_COMMON.read_text(encoding="utf-8")
     body = text.split("diagnose_sources_container() {", 1)[1].split("\n}", 1)[0]
