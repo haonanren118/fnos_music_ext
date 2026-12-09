@@ -1158,7 +1158,7 @@ install_sources_container() {
     local waited=0
     if [ "${ENABLE_MUSICBOX}" -eq 1 ]; then
         waited=1
-        if wait_http "http://127.0.0.1:8770/healthz" 60 2; then
+        if wait_http "http://127.0.0.1:8770/healthz" "$(health_tries 60)" 2; then
             log_info "musicbox 已就绪 http://127.0.0.1:8770/healthz"
         else
             log_err "等待 musicbox healthz 超时"
@@ -1168,7 +1168,7 @@ install_sources_container() {
     fi
     if [ "${ENABLE_MUSICDL}" -eq 1 ]; then
         waited=1
-        if wait_http "http://127.0.0.1:8768/healthz" 90 2; then
+        if wait_http "http://127.0.0.1:8768/healthz" "$(health_tries 90)" 2; then
             log_info "musicdl 已就绪 http://127.0.0.1:8768/healthz"
         else
             log_err "等待 musicdl healthz 超时"
@@ -1178,7 +1178,7 @@ install_sources_container() {
     fi
     if [ "${ENABLE_LX}" -eq 1 ]; then
         waited=1
-        if wait_http "http://127.0.0.1:8772/healthz" 60 2; then
+        if wait_http "http://127.0.0.1:8772/healthz" "$(health_tries 60)" 2; then
             log_info "lxmusic 已就绪 http://127.0.0.1:8772/healthz"
         else
             log_err "等待 lxmusic healthz 超时"
@@ -1187,7 +1187,7 @@ install_sources_container() {
         fi
     fi
     if [ "${WEBUI_FLAG}" = "true" ]; then
-        if wait_http "http://127.0.0.1:8774/healthz" 60 2; then
+        if wait_http "http://127.0.0.1:8774/healthz" "$(health_tries 60)" 2; then
             log_info "WebUI 已就绪 http://127.0.0.1:8774/healthz"
         else
             log_err "等待 WebUI healthz 超时"

@@ -211,6 +211,19 @@ wait_http() {
     ' wait-http "${url}" "${delay}" "${url}"
 }
 
+health_tries() {
+    # 秒 → wait_http 的 tries 换算（delay 固定 2s）。FNMUSIC_HEALTH_TIMEOUT 可整体
+    # 覆盖单服务等待上限：低配 / ARM 机型首次拉起明显更慢时用
+    #   FNMUSIC_HEALTH_TIMEOUT=300 ./install.sh
+    # 自救；未设置或非法值一律沿用各服务既有默认窗口（行为与旧版一致）。
+    local sec="${1:-60}" override="${FNMUSIC_HEALTH_TIMEOUT:-}"
+    case "${override}" in
+        ''|*[!0-9]*) ;;
+        *) if [ "${override}" -gt 0 ]; then sec="${override}"; fi ;;
+    esac
+    echo $(( (sec + 1) / 2 ))
+}
+
 reclaim_container() {
     # Compose can reconcile its own containers without destructive rm -f.
     # When --adopt is passed (explicit migration), remove the foreign container
@@ -253,13 +266,27 @@ env_newer_than_container() {
 }
 
 diagnose_sources_container() {
-    # healthz 超时取证：supervisor 进程状态 + 容器日志尾部随安装日志落盘，
-    # 让「进程集与 .env 不一致 / 程序启动失败」一眼可辨（issue 反馈可直接贴）。
+    # healthz 超时取证：容器状态 + supervisor 进程状态 + 端口监听 + 容器日志尾部
+    # 随安装日志落盘，让「容器没起来 / 进程集与 .env 不一致 / 程序启动失败 / 端口被占」
+    # 一眼可辨（issue 反馈可直接贴，不再只有一句"等待 healthz 超时"）。
     local name="$1" line
-    log_warn "采集 ${name} 诊断信息（supervisorctl status / 容器日志尾部）..."
+    log_warn "采集 ${name} 诊断信息（docker ps -a / supervisorctl status / ss -lntp / 容器日志尾部）..."
+    if ! run_docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "${name}"; then
+        log_warn "  [docker-ps] 容器 ${name} 不存在：compose up 未成功，或容器已被移除"
+    fi
+    while IFS= read -r line; do
+        [ -n "${line}" ] && log_warn "  [docker-ps] ${line}"
+    done < <(run_docker ps -a --filter "name=${name}" \
+        --format '{{.Names}} {{.Status}} {{.Ports}}' 2>/dev/null || true)
     while IFS= read -r line; do
         [ -n "${line}" ] && log_warn "  [supervisor] ${line}"
     done < <(run_docker exec "${name}" supervisorctl -c /etc/supervisor/supervisord.conf status 2>/dev/null || true)
+    # 端口监听归属：8768/8770/8772/8774 无监听 = 进程没起来；监听者是别的进程 = 端口被占
+    if command -v ss >/dev/null 2>&1; then
+        while IFS= read -r line; do
+            [ -n "${line}" ] && log_warn "  [ss] ${line}"
+        done < <(ss -lntp 2>/dev/null | grep -E '[:.](8768|8770|8772|8774)\b' || true)
+    fi
     while IFS= read -r line; do
         [ -n "${line}" ] && log_warn "  [container-log] ${line}"
     done < <(run_docker logs --tail 40 "${name}" 2>&1 || true)

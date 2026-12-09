@@ -565,7 +565,8 @@ else
 fi
 
 wait_source() {
-    local name="$1" url="$2" tries="${3:-60}"
+    local name="$1" url="$2" tries
+    tries="$(health_tries "${3:-60}")"
     if wait_http "${url}/healthz" "${tries}" 2; then
         log_info "${name} 已就绪 ${url}/healthz"
         return 0

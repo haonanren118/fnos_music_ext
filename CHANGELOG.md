@@ -6,6 +6,43 @@
 
 ## [Unreleased]
 
+## [2.7.18] - 2026-12-09
+
+### 修复：ARM 机器装不上离线完整包（`无法安装 fnmusic-ext` / `等待 musicdl healthz 超时`）
+
+**现象**：网友在 RK3399（aarch64 / Debian 12 / python 3.11）上安装 2.7.17 离线完整包，
+应用中心报「无法安装 fnmusic-ext」，安装日志停在 `[ERROR] 等待 musicdl healthz 超时`。
+
+**根因一（主因）**：离线包 `proxy/wheels/` 里 `pydantic_core` 只有
+`manylinux_2_17_x86_64` 一个轮子，而 `ensure_proxy_deps.sh` 的离线分支先执行
+`pip install --no-index --find-links proxy/wheels`。pip 会跳过不兼容的轮子，直接报
+`No matching distribution found for pydantic-core==2.46.5`，整组离线安装失败并回退在线源；
+断网机器就永久卡在这一步。旧日志只有一句「内置 wheels 安装失败」，与网络故障无法区分。
+
+**根因二**：healthz 超时后的取证不全（只有 supervisor 状态与容器日志尾部），无法判断
+「容器根本没起来」还是「容器起来了但进程没起来 / 宿主端口被占」。
+
+**修复**：
+1. `proxy/wheels/` 补齐 aarch64 的 `pydantic_core 2.46.5`（cp311，sha256 与 PyPI 一致，
+   与 `pydantic 2.13.5` 锁定的 `pydantic-core==2.46.5` 严格对齐）；x86_64 轮子保留，
+   同一目录多架构并存，由 pip 按当前平台自选。
+2. `ensure_proxy_deps.sh` 离线安装失败时打印当前架构 / python 版本 / pip 具体缺哪个包
+   （`explain_wheels_mismatch`），现场一眼可辨是「轮子缺架构」还是真的网络故障。
+3. `diagnose_sources_container` 增补 `docker ps -a`（容器是否创建、退出状态）与
+   `ss -lntp`（8768/8770/8772/8774 有无监听、被谁占用）；容器不存在时直接点名。
+4. healthz 等待窗口支持 `FNMUSIC_HEALTH_TIMEOUT=<秒>` 覆盖（`health_tries`，
+   install.sh 与 extend.sh 共用）。默认窗口保持原值，仅供低配机型首次拉起慢时自救。
+
+**测试**：新增 `packaging/tests/test_offline_wheels.py`（15 项）：
+- 每个二进制依赖必须同时具备 x86_64 / aarch64 轮子，且版本必须等于 pydantic 的锁定值；
+- 用 pip 跨平台解析（`--platform manylinux2014_aarch64 --python-version 3.11 --only-binary`）
+  **真实模拟** ARM 上从内置 wheels 解依赖，解析不出来即红；
+- healthz 窗口换算与非法值回落；诊断函数必须含 `docker ps -a` 与 `ss -lntp`。
+移走 aarch64 轮子后其中 3 项立即变红，报错与网友现场完全一致，证明测试有效。
+
+**窗口为什么不直接加倍**：RK3399 上实测 restart→healthz 仅 8 秒，90 秒窗口本就充裕；
+网友那次超时的真实原因是上面的 wheel 缺失导致代理依赖没装成，放宽等待只会让失败更慢。
+
 ## [2.7.17] - 2026-12-05
 
 ### 修复：热更新 / 安装包 / 读宿主文件全部 404（`Not Found`）
