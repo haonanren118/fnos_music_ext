@@ -119,9 +119,13 @@ def fetch_all(client: httpx.Client) -> tuple[dict[str, bytes], dict[str, str]]:
     # mg：咪咕 search_all（对照 mg_search）
     try:
         r = client.get(
-            "https://c.music.migu.cn/MIGUM2.0/v1.0/content/search_all.do",
-            params={"text": KEYWORD, "pageNo": 1, "pageSize": 30, "resource": 1},
-            headers={"User-Agent": UA_MOBILE, "Referer": "https://m.music.migu.cn/"},
+            "https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/search_all.do",
+            params={
+                "text": KEYWORD, "pageNo": 1, "pageSize": 30,
+                "isCopyright": 1, "isCorrect": 1,
+                "searchSwitch": '{"song":1,"album":0,"singer":0,"tagSong":0,"mvSong":0,"songlist":0,"bestShow":1}',
+            },
+            headers={"User-Agent": UA_MOBILE, "Referer": "https://music.migu.cn/"},
         )
         r.raise_for_status()
         out["mg_search.json"] = r.content

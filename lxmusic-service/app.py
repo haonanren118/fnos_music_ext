@@ -625,9 +625,16 @@ async def wy_resolve_lyric(client: httpx.AsyncClient, identifier: str) -> str:
 async def mg_search(client: httpx.AsyncClient, keyword: str, limit: int) -> list[dict]:
     fetch_size = max(limit * 2, 10)
     r = await client.get(
-        "https://c.music.migu.cn/MIGUM2.0/v1.0/content/search_all.do",
-        params={"text": keyword, "pageNo": 1, "pageSize": fetch_size, "resource": 1},
-        headers={"User-Agent": UA_MOBILE, "Referer": "https://m.music.migu.cn/"},
+        "https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/search_all.do",
+        params={
+            "text": keyword,
+            "pageNo": 1,
+            "pageSize": fetch_size,
+            "isCopyright": 1,
+            "isCorrect": 1,
+            "searchSwitch": '{"song":1,"album":0,"singer":0,"tagSong":0,"mvSong":0,"songlist":0,"bestShow":1}',
+        },
+        headers={"User-Agent": UA_MOBILE, "Referer": "https://music.migu.cn/"},
     )
     r.raise_for_status()
     data = r.json() or {}
@@ -639,16 +646,17 @@ async def mg_search(client: httpx.AsyncClient, keyword: str, limit: int) -> list
         cid = str(it.get("copyrightId") or it.get("id") or "")
         if not cid:
             return None
-        title = str(it.get("songName") or "")
+        title = str(it.get("name") or it.get("songName") or "")
         if _explicit_trial(it) or any(marker in title for marker in _TRIAL_TITLE_MARKERS):
             return None
         singers = it.get("singers") or []
         artist = " / ".join(str(s.get("name") or "") for s in singers if isinstance(s, dict))
         album = it.get("albums") or []
         album_name = str(album[0].get("albumName") or album[0].get("name") or "") if album and isinstance(album[0], dict) else ""
-        covers = it.get("albumMaterialList") or []
-        cover = str((covers[0] or {}).get("coverUrl") or "") if covers else ""
-        tones = {str(t.get("toneType") or "").upper() for t in (it.get("toneFlags") or []) if isinstance(t, dict)}
+        covers = it.get("imgItems") or it.get("albumMaterialList") or []
+        cover = str((covers[0] or {}).get("img") or (covers[0] or {}).get("coverUrl") or "") if covers else ""
+        rates = it.get("rateFormats") or it.get("toneFlags") or []
+        tones = {str(t.get("formatType") or t.get("toneType") or "").upper() for t in rates if isinstance(t, dict)}
         length_ms = int(it.get("length") or 0)
         item = {
             "id": f"lx:mg:{cid}",
@@ -661,7 +669,7 @@ async def mg_search(client: httpx.AsyncClient, keyword: str, limit: int) -> list
             "cover_url": cover,
             "file_size": 0,
             "lyric": "",
-            "lrc_url": str(it.get("lrcUrl") or ""),
+            "lrc_url": str(it.get("lyricUrl") or it.get("lrcUrl") or ""),
             "copyright_id": cid,
             # 咪咕无原唱字段；toneFlags 里的 ORI 类标记非原唱语义，不做硬标识
             "is_original": None,
