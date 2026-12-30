@@ -8,11 +8,7 @@
 
 ## [2.8.0] - 2026-12-30
 
-### 修复：咪咕搜索不可用
-
-- 咪咕官方搜索接口域名 `c.music.migu.cn` 已停用（DNS 无法解析），迁移到官方新域名 `app.c.nf.migu.cn`。
-- 同步适配新接口的请求参数（`isCopyright` / `isCorrect` / `searchSwitch`）与返回字段（`name` / `imgItems` / `rateFormats` / `lyricUrl`）。
-- 修复后咪咕搜索恢复，配合音源 v2.5.0 的官方 h5 v2.4 播放接口可正常出链。
+### 修复已知问题
 
 ## [2.7.20] - 2026-12-09
 
